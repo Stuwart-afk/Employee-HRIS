@@ -2,6 +2,9 @@
 // employee/onboarding.php
 
 require_once __DIR__ . '/../authentication/guard.php';
+$account = require_access('employee_onboarding', 'view', 'own', ['employee']);
+// everything an employee posts here is self-service onboarding
+rbac_gate_post('employee_onboarding', [], 'emp_onb_action', 'submit', 'own');
 require_once __DIR__ . '/../config/database.php';
 
 $realtimeHelper = __DIR__ . '/../includes/realtime_push.php';
