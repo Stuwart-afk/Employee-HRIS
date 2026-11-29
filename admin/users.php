@@ -3,7 +3,8 @@
 // User directory, account details, account editing, and soft deactivation.
 
 require_once __DIR__ . '/../authentication/guard.php';
-$account = require_access('user_management', 'view', 'all');
+$account = require_access('user_management', 'view', 'all', ['admin']);
+rbac_gate_post('user_management', ['save_account' => 'edit', 'change_status' => 'edit'], 'action', 'edit', 'all');
 
 require_once __DIR__ . '/../classes/AuditLogger.php';
 require_once __DIR__ . '/../config/helpers.php';
