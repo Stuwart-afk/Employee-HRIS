@@ -1,1334 +1,757 @@
 <?php
 // admin/permissions.php
-// System role and employee rank permission management.
+// Roles & Permissions (RBAC v2)
+//
+//   Overview      who can do what, at a glance (read only)
+//   Edit access   change HR, Employee, Team Leader and Manager
+//   Check a user  what one real account can do, and which pages it can open
+//   Page map      which permission each page needs, and who passes
+//   History       every change made on this page
+//
+// Rules (also shown on the page):
+//   - Admin always has everything and cannot be edited, so nobody can lock themselves out.
+//   - User management, Audit trail, Roles & Permissions and Backups are admin only.
+//   - A rank ADDS to the role. "Deny" on a rank blocks an action even if the role allows it.
 
 require_once __DIR__ . '/../authentication/guard.php';
 
 $account = require_access('system_settings', 'view', 'all', ['admin']);
+rbac_gate_post('system_settings', ['save' => 'edit', 'reset' => 'edit'], 'op', 'edit', 'all');
 
 require_once __DIR__ . '/../config/helpers.php';
+require_once __DIR__ . '/../classes/AuditLogger.php';
+require_once __DIR__ . '/../classes/RbacPages.php';
 
-$actions = [
-    'view'    => 'View',
-    'create'  => 'Create',
-    'edit'    => 'Edit',
-    'delete'  => 'Delete',
-    'approve' => 'Approve',
-    'submit'  => 'Submit',
+$pdo = guard_pdo();
+
+// ─────────────────────────── what can be edited ───────────────────────────
+
+$subjects = [
+    'role:hr' => [
+        'type' => 'role', 'key' => 'hr', 'label' => 'HR Staff', 'kind' => 'Role',
+        'scope' => 'all', 'scopeText' => 'All employees',
+        'desc' => 'HR works on the whole company. Tick what HR may do in each module.',
+    ],
+    'role:employee' => [
+        'type' => 'role', 'key' => 'employee', 'label' => 'Employee', 'kind' => 'Role',
+        'scope' => 'own', 'scopeText' => 'Own records only',
+        'desc' => 'Everyone with an employee account starts here. Self-service only.',
+    ],
+    'rank:team_leader' => [
+        'type' => 'rank', 'key' => 'team_leader', 'label' => 'Team Leader', 'kind' => 'Rank',
+        'scope' => 'team', 'scopeText' => 'Direct reports (team)',
+        'desc' => 'Adds to the Employee role. Granted actions apply to the leader\'s team.',
+    ],
+    'rank:manager' => [
+        'type' => 'rank', 'key' => 'manager', 'label' => 'Manager', 'kind' => 'Rank',
+        'scope' => 'department', 'scopeText' => 'Whole department',
+        'desc' => 'Adds to the Employee role. Granted actions apply to the manager\'s department.',
+    ],
 ];
 
-// These scopes are fixed by employee rank.
-$rankScopes = [
-    'manager'     => 'department',
-    'team_leader' => 'team',
-    'employee'    => 'own',
+// Powerful actions get a warning mark and are highlighted in the review step.
+$sensitive = [
+    'payroll'          => ['create', 'edit', 'approve'],
+    'employee_records' => ['create', 'delete'],
+    'attendance'       => ['delete', 'approve'],
+    'leave_requests'   => ['approve'],
+    'promotion_management' => ['approve'],
 ];
 
-$rankScopeLabels = [
-    'manager'     => 'Assigned department',
-    'team_leader' => 'Assigned team',
-    'employee'    => 'Own records',
+$tabs = [
+    'overview' => ['Overview', 'bi-grid-3x3-gap'],
+    'edit'     => ['Edit access', 'bi-sliders'],
+    'check'    => ['Check a user', 'bi-person-check'],
+    'pages'    => ['Page map', 'bi-signpost-split'],
+    'history'  => ['History', 'bi-clock-history'],
 ];
 
-$editableRoles = ['hr', 'employee'];
-
-$message = '';
-$error = '';
-
-if (isset($_SESSION['permission_success'])) {
-    $message = (string) $_SESSION['permission_success'];
-    unset($_SESSION['permission_success']);
+$tab = (string) ($_GET['tab'] ?? 'overview');
+if (!isset($tabs[$tab])) {
+    $tab = 'overview';
+}
+$who = (string) ($_GET['who'] ?? 'role:hr');
+if (!isset($subjects[$who])) {
+    $who = 'role:hr';
 }
 
-if (isset($_SESSION['permission_error'])) {
-    $error = (string) $_SESSION['permission_error'];
-    unset($_SESSION['permission_error']);
+$flashOk = '';
+$flashErr = '';
+
+if (isset($_GET['saved'])) {
+    $n = (int) $_GET['saved'];
+    $flashOk = $n > 0
+        ? $n . ' permission change' . ($n === 1 ? '' : 's') . ' saved. They apply immediately.'
+        : 'Nothing was changed.';
+}
+if (isset($_GET['reset'])) {
+    $flashOk = 'Defaults restored.';
 }
 
-/*
-|--------------------------------------------------------------------------
-| Load configuration data
-|--------------------------------------------------------------------------
-*/
-
-try {
-    $roles = $pdo->query("
-        SELECT id, role_key, role_name, is_protected
-        FROM roles
-        WHERE role_key IN ('admin', 'hr', 'employee')
-        ORDER BY FIELD(role_key, 'admin', 'hr', 'employee')
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    $modules = $pdo->query("
-        SELECT id, module_key, module_name, is_active
-        FROM modules
-        ORDER BY sort_order, module_name
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    $permissions = $pdo->query("
-        SELECT id, permission_key
-        FROM permissions
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    $roleIds = [];
-    foreach ($roles as $role) {
-        $roleIds[$role['role_key']] = (int) $role['id'];
-    }
-
-    $moduleIds = [];
-    foreach ($modules as $module) {
-        $moduleIds[$module['module_key']] = (int) $module['id'];
-    }
-
-    $permissionIds = [];
-    foreach ($permissions as $permission) {
-        $permissionIds[$permission['permission_key']] = (int) $permission['id'];
-    }
-
-    // System role permissions.
-    $roleExisting = [];
-
-    $roleRows = $pdo->query("
-        SELECT
-            r.role_key,
-            m.module_key,
-            p.permission_key,
-            rp.data_scope
-        FROM role_permissions rp
-        INNER JOIN roles r ON r.id = rp.role_id
-        INNER JOIN modules m ON m.id = rp.module_id
-        INNER JOIN permissions p ON p.id = rp.permission_id
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    foreach ($roleRows as $row) {
-        $roleExisting[$row['role_key']][$row['module_key']][$row['permission_key']]
-            = $row['data_scope'];
-    }
-
-    // Employee rank permissions.
-    $rankExisting = [];
-
-    $rankRows = $pdo->query("
-        SELECT
-            rank_key,
-            module_id,
-            permission_id,
-            effect,
-            data_scope
-        FROM rank_permissions
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    $moduleKeysById = array_flip($moduleIds);
-    $permissionKeysById = array_flip($permissionIds);
-
-    foreach ($rankRows as $row) {
-        $moduleKey = $moduleKeysById[(int) $row['module_id']] ?? null;
-        $actionKey = $permissionKeysById[(int) $row['permission_id']] ?? null;
-
-        if ($moduleKey === null || $actionKey === null) {
-            continue;
-        }
-
-        $rankExisting[$row['rank_key']][$moduleKey][$actionKey] = [
-            'effect' => $row['effect'],
-            'scope'  => $row['data_scope'],
-        ];
-    }
-} catch (Throwable $e) {
-    error_log('Permission page loading failed: ' . $e->getMessage());
-
-    $roles = [];
-    $modules = [];
-    $roleIds = [];
-    $moduleIds = [];
-    $permissionIds = [];
-    $roleExisting = [];
-    $rankExisting = [];
-
-    $error = 'Unable to load permission settings. Please check the database.';
-}
-
-/*
-|--------------------------------------------------------------------------
-| Save configuration
-|--------------------------------------------------------------------------
-*/
+// ─────────────────────────── save / reset ───────────────────────────
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check($account['role']);
 
+    $op         = (string) ($_POST['op'] ?? '');
+    $subjectKey = (string) ($_POST['subject'] ?? '');
+
     try {
-        $configType = (string) ($_POST['config_type'] ?? '');
-        $configKey = (string) ($_POST['config_key'] ?? '');
-
-        $enabledModules = $_POST['module_enabled'] ?? [];
-        $submittedActions = $_POST['actions'] ?? [];
-
-        if (!is_array($enabledModules) || !is_array($submittedActions)) {
-            throw new RuntimeException('Invalid permission data.');
+        if (!isset($subjects[$subjectKey])) {
+            throw new RuntimeException('Unknown role or rank.');
         }
+        $type = $subjects[$subjectKey]['type'];
+        $key  = $subjects[$subjectKey]['key'];
 
-        if (!in_array($configType, ['role', 'rank'], true)) {
-            throw new RuntimeException('Invalid configuration type.');
-        }
-
-        // Determine the fixed data scope for this configuration.
-        if ($configType === 'role') {
-            if (!in_array($configKey, $editableRoles, true)) {
-                throw new RuntimeException('This system role cannot be edited.');
+        if ($op === 'save') {
+            $cells = $_POST['cell'] ?? [];
+            if (!is_array($cells)) {
+                throw new RuntimeException('Invalid permission data.');
             }
+            $changes = Rbac::saveSubject($pdo, $type, $key, $cells);
 
-            if (!isset($roleIds[$configKey])) {
-                throw new RuntimeException('Invalid system role.');
-            }
-
-            $configId = $roleIds[$configKey];
-            $fixedScope = 'all';
-        } else {
-            if (!array_key_exists($configKey, $rankScopes)) {
-                throw new RuntimeException('Invalid employee rank.');
-            }
-
-            $fixedScope = $rankScopes[$configKey];
-        }
-
-        // Only active modules can be configured.
-        $activeModuleKeys = [];
-
-        foreach ($modules as $module) {
-            if ((bool) $module['is_active']) {
-                $activeModuleKeys[] = $module['module_key'];
-            }
-        }
-
-        $selectedModuleKeys = [];
-
-        foreach ($enabledModules as $moduleKey => $value) {
-            if (
-                !is_string($moduleKey) ||
-                !in_array($moduleKey, $activeModuleKeys, true) ||
-                (string) $value !== '1'
-            ) {
-                throw new RuntimeException('Invalid module selection.');
-            }
-
-            $selectedModuleKeys[] = $moduleKey;
-        }
-
-        // Validate all submitted action permissions.
-        $validatedActions = [];
-
-        foreach ($selectedModuleKeys as $moduleKey) {
-            if (!isset($moduleIds[$moduleKey])) {
-                throw new RuntimeException('Invalid module.');
-            }
-
-            $moduleActions = $submittedActions[$moduleKey] ?? [];
-
-            if (!is_array($moduleActions)) {
-                throw new RuntimeException('Invalid action permissions.');
-            }
-
-            foreach ($actions as $actionKey => $actionLabel) {
-                if (!isset($permissionIds[$actionKey])) {
-                    throw new RuntimeException("Missing permission: {$actionKey}");
+            if ($changes) {
+                $lines = [];
+                foreach ($changes as [$module, $action, $from, $to]) {
+                    $mLabel = Rbac::CATALOG[$module]['label'] ?? $module;
+                    $aLabel = Rbac::CATALOG[$module]['actions'][$action][0] ?? $action;
+                    $lines[] = "{$mLabel} > {$aLabel}: {$from} -> {$to}";
                 }
-
-                $effect = $moduleActions[$actionKey] ?? 'deny';
-
-                if (!in_array($effect, ['allow', 'deny'], true)) {
-                    throw new RuntimeException("Invalid {$actionLabel} permission.");
-                }
-
-                $validatedActions[$moduleKey][$actionKey] = $effect;
+                AuditLogger::log('update', 'rbac_permissions', null, [
+                    'message' => 'Permissions changed for ' . $subjects[$subjectKey]['label'] . ' (' . count($changes) . ').',
+                    'subject' => $subjectKey,
+                    'changes' => array_slice($lines, 0, 80),
+                ]);
             }
+            header('Location: /admin/permissions.php?tab=edit&who=' . rawurlencode($subjectKey) . '&saved=' . count($changes));
+            exit;
         }
 
-        $pdo->beginTransaction();
-
-        if ($configType === 'role') {
-            // Replace this role's complete configuration.
-            $delete = $pdo->prepare("
-                DELETE FROM role_permissions
-                WHERE role_id = :role_id
-            ");
-
-            $delete->execute(['role_id' => $configId]);
-
-            $insert = $pdo->prepare("
-                INSERT INTO role_permissions
-                    (role_id, module_id, permission_id, data_scope)
-                VALUES
-                    (:role_id, :module_id, :permission_id, :data_scope)
-            ");
-
-            foreach ($selectedModuleKeys as $moduleKey) {
-                foreach ($actions as $actionKey => $actionLabel) {
-                    $effect = $validatedActions[$moduleKey][$actionKey];
-
-                    $insert->execute([
-                        'role_id'       => $configId,
-                        'module_id'     => $moduleIds[$moduleKey],
-                        'permission_id' => $permissionIds[$actionKey],
-                        'data_scope'    => $effect === 'allow' ? 'all' : 'none',
-                    ]);
-                }
-            }
-        } else {
-            // Replace this rank's complete configuration.
-            $delete = $pdo->prepare("
-                DELETE FROM rank_permissions
-                WHERE rank_key = :rank_key
-            ");
-
-            $delete->execute(['rank_key' => $configKey]);
-
-            $insert = $pdo->prepare("
-                INSERT INTO rank_permissions
-                    (rank_key, module_id, permission_id, effect, data_scope)
-                VALUES
-                    (:rank_key, :module_id, :permission_id, :effect, :data_scope)
-            ");
-
-            foreach ($selectedModuleKeys as $moduleKey) {
-                foreach ($actions as $actionKey => $actionLabel) {
-                    $effect = $validatedActions[$moduleKey][$actionKey];
-
-                    $insert->execute([
-                        'rank_key'      => $configKey,
-                        'module_id'     => $moduleIds[$moduleKey],
-                        'permission_id' => $permissionIds[$actionKey],
-                        'effect'        => $effect,
-                        'data_scope'    => $effect === 'allow' ? $fixedScope : 'none',
-                    ]);
-                }
-            }
+        if ($op === 'reset') {
+            $rows = Rbac::resetSubject($pdo, $type, $key);
+            AuditLogger::log('update', 'rbac_permissions', null, [
+                'message' => 'Permissions reset to defaults for ' . $subjects[$subjectKey]['label'] . '.',
+                'subject' => $subjectKey,
+                'rows'    => $rows,
+            ]);
+            header('Location: /admin/permissions.php?tab=edit&who=' . rawurlencode($subjectKey) . '&reset=1');
+            exit;
         }
 
-        $pdo->commit();
-
-        Rbac::reset();
-
-        $_SESSION['permission_success'] = 'Permissions successfully updated.';
-
-        header('Location: /admin/permissions.php');
-        exit;
+        throw new RuntimeException('Unknown action.');
+    } catch (RuntimeException $e) {
+        $flashErr = $e->getMessage();
+        $tab = 'edit';
+        $who = isset($subjects[$subjectKey]) ? $subjectKey : $who;
     } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
+        error_log('permissions.php save failed: ' . $e->getMessage());
+        $flashErr = 'Could not save the changes. Nothing was changed. Please try again.';
+        $tab = 'edit';
+        $who = isset($subjects[$subjectKey]) ? $subjectKey : $who;
+    }
+}
+
+// ─────────────────────────── helpers for the views ───────────────────────────
+
+/** Catalog modules grouped by their group name, in catalog order. */
+$groups = [];
+foreach (Rbac::CATALOG as $moduleKey => $def) {
+    $groups[$def['group']][$moduleKey] = $def;
+}
+
+$scopeText = [
+    'all' => 'all data', 'department' => 'department', 'team' => 'team', 'own' => 'own data', 'none' => 'no access',
+];
+
+/** Chips for one subject/module in the overview and check views. */
+$renderChips = static function (array $eff, string $module, ?array $base = null) use ($scopeText): string {
+    $out = '';
+    foreach (Rbac::CATALOG[$module]['actions'] as $action => $meta) {
+        $scope = $eff[$module][$action] ?? 'none';
+        if ($scope === 'none') {
+            continue;
         }
-
-        error_log('Permission update failed: ' . $e->getMessage());
-
-        $error = 'Unable to save permissions. No changes were applied.';
+        $viaRank = $base !== null && (($base[$module][$action] ?? 'none') === 'none' || Rbac::scopeLevel($scope) > Rbac::scopeLevel($base[$module][$action]));
+        $out .= '<span class="pm2-tag' . ($viaRank ? ' pm2-tag-rank' : '') . '" title="'
+            . h($meta[1] . ' (' . ($scopeText[$scope] ?? $scope) . ')') . '">' . h($meta[0]) . '</span>';
     }
-}
+    return $out !== '' ? $out : '<span class="pm2-none">&mdash;</span>';
+};
 
-/*
-|--------------------------------------------------------------------------
-| Build configuration cards and modals
-|--------------------------------------------------------------------------
-*/
-
-$configurations = [];
-
-foreach ($roles as $role) {
-    if (!in_array($role['role_key'], $editableRoles, true)) {
-        continue;
-    }
-
-    $configurations[] = [
-        'type'        => 'role',
-        'key'         => $role['role_key'],
-        'title'       => $role['role_name'],
-        'description' => $role['role_key'] === 'hr'
-            ? 'Manage HR module access and actions.'
-            : 'Manage employee system-role module access and actions.',
-        'scope_label' => 'General access',
-    ];
-}
-
-foreach ($rankScopes as $rankKey => $scope) {
-    $rankTitles = [
-        'manager'     => 'Manager',
-        'team_leader' => 'Team Leader',
-        'employee'    => 'Employee',
-    ];
-
-    $rankDescriptions = [
-        'manager'     => 'Manages the entire assigned department.',
-        'team_leader' => 'Manages the assigned team.',
-        'employee'    => 'Performs assigned work and accesses own records.',
-    ];
-
-    $configurations[] = [
-        'type'        => 'rank',
-        'key'         => $rankKey,
-        'title'       => $rankTitles[$rankKey],
-        'description' => $rankDescriptions[$rankKey],
-        'scope_label' => $rankScopeLabels[$rankKey],
-    ];
-}
-
-$activeModules = count(array_filter(
-    $modules,
-    static fn($module) => (bool) $module['is_active']
-));
-
-$enabledPermissionCount = 0;
-
-foreach ($roleExisting as $roleData) {
-    foreach ($roleData as $moduleData) {
-        foreach ($moduleData as $scope) {
-            if ($scope !== 'none') {
-                $enabledPermissionCount++;
-            }
-        }
-    }
-}
-
-foreach ($rankExisting as $rankData) {
-    foreach ($rankData as $moduleData) {
-        foreach ($moduleData as $permissionData) {
-            if (($permissionData['effect'] ?? 'deny') === 'allow') {
-                $enabledPermissionCount++;
-            }
-        }
-    }
-}
-
+$pageTitle = 'Roles & Permissions';
 $cssPageOverride = 'users';
-
 require __DIR__ . '/../templates/adminTemplates/header.php';
 ?>
-
 <style>
-    .user-management {
-        width: 100%;
-        max-width: 1200px;
-        margin-inline: auto;
-        padding: 0 20px 30px;
-        display: grid;
-        gap: 16px;
-        min-width: 0;
-    }
-
-    .user-management,
-    .user-management * {
-        box-sizing: border-box;
-    }
-
-    .um-heading {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 18px;
-        flex-wrap: wrap;
-    }
-
-    .um-heading h1 {
-        margin: 5px 0 6px;
-        font-size: clamp(25px, 3vw, 32px);
-    }
-
-    .um-heading p:not(.um-eyebrow) {
-        margin: 0;
-        color: var(--muted, #aaa0b2);
-        font-size: 13px;
-    }
-
-    .um-eyebrow {
-        margin: 0;
-        color: #8da8ff;
-        font-size: 10px;
-        letter-spacing: .14em;
-        font-weight: 800;
-    }
-
-    .um-metrics {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 12px;
-    }
-
-    .um-metric,
-    .um-role-card,
-    .um-info-panel {
-        border: 1px solid var(--border, rgba(255, 255, 255, .08));
-        border-radius: 13px;
-        background: rgba(20, 27, 55, .72);
-    }
-
-    .um-metric {
-        padding: 15px 17px;
-    }
-
-    .um-metric span {
-        display: block;
-        color: var(--muted, #aaa0b2);
-        font-size: 12px;
-    }
-
-    .um-metric strong {
-        display: block;
-        margin-top: 7px;
-        font-size: 25px;
-    }
-
-    .um-alert {
-        padding: 11px 14px;
-        border-radius: 10px;
-        font-size: 12px;
-    }
-
-    .um-alert.success {
-        background: rgba(52, 211, 153, .1);
-        color: #a7f3d0;
-        border: 1px solid rgba(52, 211, 153, .25);
-    }
-
-    .um-alert.error {
-        background: rgba(248, 113, 113, .1);
-        color: #fecaca;
-        border: 1px solid rgba(248, 113, 113, .25);
-    }
-
-    .um-section-heading {
-        margin: 8px 0 0;
-        font-size: 15px;
-    }
-
-    .um-section-description {
-        margin: -9px 0 0;
-        color: var(--muted, #aaa0b2);
-        font-size: 12px;
-    }
-
-    .um-role-grid {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 14px;
-    }
-
-    .um-role-card {
-        min-width: 0;
-        padding: 19px;
-        display: grid;
-        gap: 14px;
-    }
-
-    .um-role-top {
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 12px;
-    }
-
-    .um-role-card h2 {
-        margin: 0 0 5px;
-        font-size: 16px;
-    }
-
-    .um-role-card p {
-        margin: 0;
-        color: var(--muted, #aaa0b2);
-        font-size: 12px;
-        line-height: 1.5;
-    }
-
-    .um-role-count {
-        color: #a5b4fc;
-        background: rgba(99, 102, 241, .14);
-        border-radius: 999px;
-        padding: 5px 9px;
-        font-size: 10px;
-        font-weight: 750;
-        white-space: nowrap;
-    }
-
-    .um-role-bottom {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 12px;
-        padding-top: 12px;
-        border-top: 1px solid var(--border, rgba(255, 255, 255, .08));
-    }
-
-    .um-role-bottom span {
-        color: var(--muted, #aaa0b2);
-        font-size: 11px;
-    }
-
-    .um-role-bottom button {
-        min-height: 35px;
-        padding: 7px 12px;
-    }
-
-    .um-info-panel {
-        padding: 17px 19px;
-    }
-
-    .um-info-panel h2 {
-        margin: 0 0 13px;
-        font-size: 14px;
-    }
-
-    .um-info-grid {
-        display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 14px;
-    }
-
-    .um-info-item strong {
-        display: block;
-        margin-bottom: 4px;
-        font-size: 12px;
-    }
-
-    .um-info-item span {
-        color: var(--muted, #aaa0b2);
-        font-size: 11px;
-        line-height: 1.5;
-    }
-
-    /* Modal */
-
-    .permission-modal {
-        position: fixed;
-        inset: 0;
-        z-index: 9999;
-        display: none;
-        align-items: center;
-        justify-content: center;
-        padding: 18px;
-        background: rgba(8, 7, 12, .76);
-        backdrop-filter: blur(5px);
-    }
-
-    .permission-modal.is-open {
-        display: flex;
-    }
-
-    .pm-modal {
-        width: min(760px, 100%);
-        max-height: 90vh;
-        overflow: auto;
-        border: 1px solid var(--border, rgba(255, 255, 255, .12));
-        border-radius: 15px;
-        background: #171d36;
-        color: #f4eff8;
-        box-shadow: 0 24px 80px rgba(0, 0, 0, .48);
-    }
-
-    .pm-modal-head {
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 16px;
-        padding: 19px 21px;
-        border-bottom: 1px solid rgba(255, 255, 255, .08);
-    }
-
-    .pm-modal-head h2 {
-        margin: 0 0 5px;
-        font-size: 19px;
-    }
-
-    .pm-modal-head p {
-        margin: 0;
-        color: var(--muted, #aaa0b2);
-        font-size: 12px;
-    }
-
-    .pm-close {
-        border: 0;
-        background: transparent;
-        color: #c9bfd2;
-        font-size: 25px;
-        cursor: pointer;
-    }
-
-    .pm-modal-body {
-        padding: 20px;
-    }
-
-    .pm-section-title {
-        margin-bottom: 5px;
-        font-size: 13px;
-        font-weight: 750;
-    }
-
-    .pm-section-description {
-        margin: 0 0 14px;
-        color: var(--muted, #aaa0b2);
-        font-size: 11px;
-    }
-
-    .pm-module-list {
-        display: grid;
-        gap: 9px;
-    }
-
-    .pm-module-card {
-        border: 1px solid rgba(255, 255, 255, .09);
-        border-radius: 10px;
-        overflow: hidden;
-    }
-
-    .pm-module-row {
-        min-height: 52px;
-        padding: 10px 13px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-    }
-
-    .pm-module-check {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        min-width: 0;
-        color: #f4eff8;
-        font-size: 12px;
-        font-weight: 650;
-    }
-
-    .pm-module-check input {
-        width: 16px;
-        height: 16px;
-        accent-color: #818cf8;
-        cursor: pointer;
-    }
-
-    .pm-module-actions {
-        display: flex;
-        align-items: center;
-        gap: 9px;
-    }
-
-    .pm-module-status {
-        color: var(--muted, #aaa0b2);
-        font-size: 10px;
-    }
-
-    .pm-permission-toggle {
-        min-height: 30px;
-        padding: 5px 9px;
-        border: 1px solid rgba(141, 168, 255, .24);
-        border-radius: 7px;
-        background: rgba(126, 151, 255, .07);
-        color: #b7c5ff;
-        font-size: 10px;
-        font-weight: 750;
-        cursor: pointer;
-    }
-
-    .pm-permission-toggle:disabled {
-        opacity: .35;
-        cursor: not-allowed;
-    }
-
-    .pm-module-editor {
-        display: none;
-        padding: 14px;
-        border-top: 1px solid rgba(255, 255, 255, .08);
-        background: rgba(8, 13, 32, .45);
-    }
-
-    .pm-module-editor.is-visible {
-        display: block;
-    }
-
-    .pm-editor-heading {
-        margin: 0 0 12px;
-        font-size: 11px;
-        font-weight: 750;
-    }
-
-    .pm-fixed-scope {
-        margin: 0 0 13px;
-        padding: 9px 11px;
-        border: 1px solid rgba(141, 168, 255, .18);
-        border-radius: 8px;
-        background: rgba(99, 102, 241, .08);
-        color: #c7d2fe;
-        font-size: 11px;
-    }
-
-    .pm-permission-grid {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 10px;
-    }
-
-    .pm-action-option {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        min-height: 40px;
-        padding: 8px 10px;
-        border: 1px solid rgba(255, 255, 255, .08);
-        border-radius: 8px;
-        background: rgba(255, 255, 255, .025);
-        font-size: 11px;
-    }
-
-    .pm-action-option label {
-        cursor: pointer;
-    }
-
-    .pm-action-option input {
-        width: 16px;
-        height: 16px;
-        accent-color: #34d399;
-        cursor: pointer;
-    }
-
-    .pm-modal-foot {
-        display: flex;
-        justify-content: flex-end;
-        gap: 9px;
-        padding: 14px 20px;
-        border-top: 1px solid rgba(255, 255, 255, .08);
-    }
-
-    .pm-modal-foot button {
-        min-height: 38px;
-        padding: 8px 15px;
-    }
-
-    @media(max-width:850px) {
-        .um-info-grid {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
-    }
-
-    @media(max-width:600px) {
-        .user-management {
-            padding-inline: 13px;
-        }
-
-        .um-role-grid {
-            grid-template-columns: 1fr;
-        }
-
-        .um-metrics {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 8px;
-        }
-
-        .um-metric {
-            padding: 12px;
-        }
-
-        .um-info-grid,
-        .pm-permission-grid {
-            grid-template-columns: 1fr;
-        }
-
-        .pm-modal {
-            max-height: 95vh;
-        }
-
-        .pm-modal-foot {
-            flex-direction: column-reverse;
-        }
-
-        .pm-modal-foot button {
-            width: 100%;
-        }
-
-        .pm-module-row {
-            align-items: flex-start;
-        }
-
-        .pm-module-status {
-            display: none;
-        }
-    }
+.pm2{width:100%;max-width:1240px;margin-inline:auto;padding:0 20px 120px;display:grid;gap:16px;min-width:0}
+.pm2,.pm2 *{box-sizing:border-box}
+.pm2 h1{margin:4px 0 6px;font-size:clamp(25px,3vw,32px)}
+.pm2-sub{margin:0;color:var(--muted,#9aa6cf);font-size:13.5px;max-width:760px;line-height:1.5}
+.pm2-eyebrow{margin:0;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--teal,#76f5e8);font-weight:700}
+.pm2-tabs{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line,#2a3566);padding-bottom:0}
+.pm2-tab{display:inline-flex;align-items:center;gap:8px;padding:11px 16px;border-radius:12px 12px 0 0;color:var(--muted,#9aa6cf);text-decoration:none;font-weight:600;font-size:14px;border:1px solid transparent;border-bottom:none;margin-bottom:-1px}
+.pm2-tab:hover{color:var(--text,#eef2ff)}
+.pm2-tab.on{color:var(--text,#eef2ff);background:var(--panel,#141b38);border-color:var(--line,#2a3566)}
+.pm2-card{background:var(--panel,#141b38);border:1px solid var(--line,#2a3566);border-radius:16px;padding:18px}
+.pm2-card h2{margin:0 0 4px;font-size:17px}
+.pm2-flash{padding:12px 16px;border-radius:12px;font-size:14px;border:1px solid}
+.pm2-ok{background:rgba(52,211,153,.1);border-color:rgba(52,211,153,.4);color:#6ee7b7}
+.pm2-err{background:rgba(251,113,133,.1);border-color:rgba(251,113,133,.45);color:#fda4af}
+.pm2-note{display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}
+.pm2-note div{background:var(--panel-2,#1a2347);border:1px solid var(--line,#2a3566);border-radius:12px;padding:12px 14px;font-size:13px;color:var(--muted,#9aa6cf);line-height:1.45}
+.pm2-note b{display:block;color:var(--text,#eef2ff);margin-bottom:2px;font-size:13.5px}
+
+/* overview + page map tables */
+.pm2-scroll{overflow-x:auto;border-radius:14px;border:1px solid var(--line,#2a3566)}
+.pm2-table{width:100%;border-collapse:collapse;font-size:13.5px;min-width:760px}
+.pm2-table th,.pm2-table td{padding:11px 12px;border-bottom:1px solid var(--line,#2a3566);text-align:left;vertical-align:top}
+.pm2-table thead th{background:var(--panel-2,#1a2347);font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted,#9aa6cf);position:sticky;top:0;z-index:1}
+.pm2-table tbody tr:last-child td{border-bottom:none}
+.pm2-table .pm2-grp td{background:rgba(139,92,246,.09);font-weight:700;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--purple,#9f8ff2)}
+.pm2-mod{font-weight:600}
+.pm2-mod small{display:block;font-weight:400;color:var(--muted,#9aa6cf);font-size:12px;margin-top:2px}
+.pm2-colsub{display:block;text-transform:none;letter-spacing:0;font-weight:500;font-size:11.5px;margin-top:2px;color:var(--muted,#9aa6cf)}
+.pm2-tag{display:inline-block;margin:2px 4px 2px 0;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(59,130,246,.14);color:#93c5fd;border:1px solid rgba(59,130,246,.35)}
+.pm2-tag-rank{background:rgba(139,92,246,.16);color:#c4b5fd;border-color:rgba(139,92,246,.45)}
+.pm2-none{color:var(--muted,#9aa6cf);opacity:.6}
+.pm2-lock{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted,#9aa6cf)}
+.pm2-legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--muted,#9aa6cf);align-items:center}
+.pm2-yes{color:#34d399;font-weight:700}
+.pm2-no{color:var(--muted,#9aa6cf);opacity:.55}
+
+/* edit tab */
+.pm2-who{display:flex;gap:8px;flex-wrap:wrap}
+.pm2-pill{display:flex;flex-direction:column;gap:1px;padding:10px 16px;border-radius:14px;border:1px solid var(--line,#2a3566);background:var(--panel,#141b38);color:var(--text,#eef2ff);text-decoration:none;min-width:150px}
+.pm2-pill small{color:var(--muted,#9aa6cf);font-size:11.5px}
+.pm2-pill b{font-size:14px}
+.pm2-pill.on{border-color:var(--blue,#3b82f6);box-shadow:0 0 0 1px var(--blue,#3b82f6) inset;background:rgba(59,130,246,.1)}
+.pm2-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.pm2-search{flex:1 1 240px;max-width:360px;padding:10px 14px;border-radius:12px;border:1px solid var(--line,#2a3566);background:var(--panel-2,#1a2347);color:var(--text,#eef2ff);font-size:14px}
+.pm2-grouphead{margin:18px 0 8px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--purple,#9f8ff2);font-weight:700}
+.pm2-row{display:grid;grid-template-columns:minmax(180px,250px) 1fr auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line,#2a3566)}
+.pm2-row:first-of-type{border-top:none}
+.pm2-row[hidden]{display:none}
+.pm2-chips{display:flex;gap:8px;flex-wrap:wrap}
+.pm2-chip{position:relative;display:inline-flex;align-items:center;gap:7px;padding:8px 13px;border-radius:999px;border:1px solid var(--line,#2a3566);background:var(--panel-2,#1a2347);color:var(--muted,#9aa6cf);font-size:13px;font-weight:600;cursor:pointer;user-select:none;transition:.12s}
+.pm2-chip:hover{border-color:var(--blue,#3b82f6);color:var(--text,#eef2ff)}
+.pm2-chip input[type=checkbox]{position:absolute;opacity:0;pointer-events:none}
+.pm2-chip i{font-size:13px}
+.pm2-chip.is-on,.pm2-chip:has(input:checked){background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.55);color:#6ee7b7}
+.pm2-chip.is-deny{background:rgba(251,113,133,.14);border-color:rgba(251,113,133,.55);color:#fda4af}
+.pm2-chip.is-inherit-on{border-style:dashed;color:#9bd8c6}
+.pm2-chip.is-changed{box-shadow:0 0 0 2px rgba(251,191,36,.55)}
+.pm2-chip:has(input:disabled){opacity:.6;cursor:not-allowed}
+.pm2-chip .pm2-warn{color:#fbbf24;font-size:12px}
+.pm2-mini{display:flex;gap:6px}
+.pm2-mini button{padding:6px 10px;border-radius:10px;border:1px solid var(--line,#2a3566);background:transparent;color:var(--muted,#9aa6cf);font-size:12px;cursor:pointer}
+.pm2-mini button:hover{color:var(--text,#eef2ff);border-color:var(--blue,#3b82f6)}
+.pm2-adminonly{opacity:.75}
+.pm2-savebar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:50;display:flex;gap:14px;align-items:center;background:#0e1430;border:1px solid var(--blue,#3b82f6);border-radius:16px;padding:12px 16px;box-shadow:0 14px 40px rgba(0,0,0,.5);max-width:calc(100vw - 24px)}
+.pm2-savebar[hidden]{display:none}
+.pm2-btn{padding:10px 16px;border-radius:12px;border:1px solid var(--line,#2a3566);background:var(--panel-2,#1a2347);color:var(--text,#eef2ff);font-weight:600;font-size:14px;cursor:pointer}
+.pm2-btn.primary{background:var(--accent-grad,linear-gradient(100deg,#76f5e8,#3b82f6));color:#06101f;border-color:transparent}
+.pm2-btn.danger{border-color:rgba(251,113,133,.5);color:#fda4af}
+dialog.pm2-dialog{width:min(640px,calc(100vw - 24px));border:1px solid var(--line,#2a3566);border-radius:18px;background:var(--panel,#141b38);color:var(--text,#eef2ff);padding:0}
+dialog.pm2-dialog::backdrop{background:rgba(3,6,18,.7)}
+.pm2-dhead{padding:18px 20px 6px}.pm2-dhead h3{margin:0;font-size:18px}
+.pm2-dlist{margin:0;padding:6px 20px 12px;max-height:48vh;overflow:auto;list-style:none;display:grid;gap:6px}
+.pm2-dlist li{display:flex;gap:10px;align-items:center;font-size:13.5px;padding:8px 10px;border-radius:10px;background:var(--panel-2,#1a2347)}
+.pm2-dlist li.warn{border:1px solid rgba(251,191,36,.5)}
+.pm2-dfoot{display:flex;justify-content:flex-end;gap:10px;padding:12px 20px 18px}
+.pm2-arrow{color:var(--muted,#9aa6cf)}
+.pm2-to-allow{color:#6ee7b7;font-weight:700}.pm2-to-deny,.pm2-to-none{color:#fda4af;font-weight:700}.pm2-to-inherit{color:#9aa6cf;font-weight:700}
+
+/* check tab */
+.pm2-pick{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.pm2-pick select{min-width:300px;max-width:100%;padding:10px 14px;border-radius:12px;border:1px solid var(--line,#2a3566);background:var(--panel-2,#1a2347);color:var(--text,#eef2ff);font-size:14px}
+.pm2-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.pm2-kpi{background:var(--panel-2,#1a2347);border:1px solid var(--line,#2a3566);border-radius:12px;padding:12px 14px}
+.pm2-kpi b{display:block;font-size:20px}.pm2-kpi span{font-size:12px;color:var(--muted,#9aa6cf)}
+.pm2-pages{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-top:8px}
+.pm2-pages a,.pm2-pages span{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;font-size:13px;text-decoration:none;border:1px solid var(--line,#2a3566);background:var(--panel-2,#1a2347);color:var(--text,#eef2ff)}
+.pm2-pages a:hover{border-color:var(--blue,#3b82f6)}
+.pm2-pages span{opacity:.45}
+.pm2-hist{display:grid;gap:10px}
+.pm2-hist details{background:var(--panel-2,#1a2347);border:1px solid var(--line,#2a3566);border-radius:12px;padding:12px 14px}
+.pm2-hist summary{cursor:pointer;font-weight:600;font-size:14px;display:flex;gap:10px;flex-wrap:wrap;justify-content:space-between}
+.pm2-hist summary small{color:var(--muted,#9aa6cf);font-weight:500}
+.pm2-hist ul{margin:10px 0 0;padding-left:18px;color:var(--muted,#9aa6cf);font-size:13px;line-height:1.6}
+@media (max-width:820px){.pm2-row{grid-template-columns:1fr}.pm2-mini{justify-content:flex-start}.pm2-savebar{flex-wrap:wrap;justify-content:center;width:calc(100vw - 24px)}}
 </style>
 
-<div class="user-management">
+<div class="pm2">
 
-    <section class="um-heading">
-        <div>
-            <p class="um-eyebrow">ACCESS CONTROL</p>
-            <h1>System Permissions</h1>
-            <p>Manage module access and actions for system roles and employee ranks.</p>
-        </div>
+  <div>
+    <p class="pm2-eyebrow">Administration</p>
+    <h1>Roles &amp; Permissions</h1>
+    <p class="pm2-sub">Decide who can see and do what. Changes apply immediately and every change is written to the audit trail.</p>
+  </div>
 
-        <div>
-            <a class="button" href="/admin/users.php">User Management</a>
-        </div>
-    </section>
+  <nav class="pm2-tabs" aria-label="Permission sections">
+    <?php foreach ($tabs as $key => [$label, $icon]): ?>
+      <a class="pm2-tab<?= $tab === $key ? ' on' : '' ?>" href="/admin/permissions.php?tab=<?= h($key) ?><?= $key === 'edit' ? '&who=' . h(rawurlencode($who)) : '' ?>">
+        <i class="bi <?= h($icon) ?>"></i><?= h($label) ?>
+      </a>
+    <?php endforeach; ?>
+  </nav>
 
-    <?php if ($message !== ''): ?>
-        <div class="um-alert success"><?= h($message) ?></div>
-    <?php endif; ?>
+  <?php if ($flashOk !== ''): ?><div class="pm2-flash pm2-ok" role="status"><?= h($flashOk) ?></div><?php endif; ?>
+  <?php if ($flashErr !== ''): ?><div class="pm2-flash pm2-err" role="alert"><?= h($flashErr) ?></div><?php endif; ?>
 
-    <?php if ($error !== ''): ?>
-        <div class="um-alert error"><?= h($error) ?></div>
-    <?php endif; ?>
+<?php // ════════════════════════ OVERVIEW ════════════════════════ ?>
+<?php if ($tab === 'overview'): ?>
+  <?php
+    $cols = [
+        'admin'       => ['Admin', 'everything, always'],
+        'hr'          => ['HR', 'all employees'],
+        'employee'    => ['Employee', 'own records'],
+        'team_leader' => ['Team Leader', 'Employee + team'],
+        'manager'     => ['Manager', 'Employee + department'],
+    ];
+    $eff = [];
+    foreach (RbacPages::SUBJECTS as $subjectKey => [$srole, $srank]) {
+        $eff[$subjectKey] = Rbac::effective($pdo, $srole, $srank ?? 'employee');
+    }
+  ?>
+  <div class="pm2-note">
+    <div><b>Role = the portal</b>Admin, HR and Employee decide which portal someone uses and their baseline access.</div>
+    <div><b>Rank = extra power</b>Team Leaders and Managers are employees who <em>add</em> access to their team or department.</div>
+    <div><b>Admin only</b>User management, Audit trail, Roles &amp; Permissions and Backups can never be given to anyone else.</div>
+  </div>
 
-    <section class="um-metrics">
-        <article class="um-metric">
-            <span>Active Modules</span>
-            <strong><?= number_format($activeModules) ?></strong>
-        </article>
+  <div class="pm2-legend">
+    <span><span class="pm2-tag">Action</span> from the role</span>
+    <span><span class="pm2-tag pm2-tag-rank">Action</span> added by the rank</span>
+    <span>Hover an action to see what it means.</span>
+  </div>
 
-        <article class="um-metric">
-            <span>Configurations</span>
-            <strong><?= number_format(count($configurations)) ?></strong>
-        </article>
-
-        <article class="um-metric">
-            <span>Allowed Actions</span>
-            <strong><?= number_format($enabledPermissionCount) ?></strong>
-        </article>
-    </section>
-
-    <h2 class="um-section-heading">System Role Permissions</h2>
-    <p class="um-section-description">
-        Configure which modules HR and Employee can access and what actions they can perform.
-    </p>
-
-    <section class="um-role-grid">
-
-        <?php foreach ($configurations as $config): ?>
-            <?php if ($config['type'] !== 'role') continue; ?>
-
-            <?php
-            $enabledCount = 0;
-
-            foreach ($modules as $module) {
-                if (
-                    (bool) $module['is_active'] &&
-                    isset($roleExisting[$config['key']][$module['module_key']])
-                ) {
-                    $enabledCount++;
-                }
-            }
-            ?>
-
-            <article class="um-role-card">
-                <div class="um-role-top">
-                    <div>
-                        <h2><?= h($config['title']) ?></h2>
-                        <p><?= h($config['description']) ?></p>
-                    </div>
-
-                    <span class="um-role-count">
-                        <?= number_format($enabledCount) ?> modules
-                    </span>
-                </div>
-
-                <div class="um-role-bottom">
-                    <span>General access</span>
-
-                    <button
-                        type="button"
-                        class="primary-button pm-open"
-                        data-modal="permissionModal_<?= h($config['type'] . '_' . $config['key']) ?>">
-                        Configure
-                    </button>
-                </div>
-            </article>
+  <div class="pm2-scroll">
+    <table class="pm2-table">
+      <thead>
+        <tr>
+          <th style="min-width:200px">Module</th>
+          <?php foreach ($cols as $c): ?><th><?= h($c[0]) ?><span class="pm2-colsub"><?= h($c[1]) ?></span></th><?php endforeach; ?>
+        </tr>
+      </thead>
+      <tbody>
+      <?php foreach ($groups as $groupName => $mods): ?>
+        <tr class="pm2-grp"><td colspan="<?= count($cols) + 1 ?>"><?= h($groupName) ?></td></tr>
+        <?php foreach ($mods as $moduleKey => $def): ?>
+          <tr>
+            <td class="pm2-mod"><?= h($def['label']) ?><small><?= h($def['description']) ?></small></td>
+            <?php foreach ($cols as $subjectKey => $c): ?>
+              <td>
+                <?php
+                  if ($subjectKey !== 'admin' && Rbac::isAdminOnly($moduleKey)) {
+                      echo '<span class="pm2-lock"><i class="bi bi-lock"></i> Admin only</span>';
+                  } else {
+                      $base = in_array($subjectKey, ['team_leader', 'manager'], true) ? $eff['employee'] : null;
+                      echo $renderChips($eff[$subjectKey], $moduleKey, $base);
+                  }
+                ?>
+              </td>
+            <?php endforeach; ?>
+          </tr>
         <?php endforeach; ?>
+      <?php endforeach; ?>
+      </tbody>
+    </table>
+  </div>
+  <p><a class="pm2-btn primary" style="display:inline-block;text-decoration:none" href="/admin/permissions.php?tab=edit">Edit access</a></p>
 
-    </section>
+<?php // ════════════════════════ EDIT ════════════════════════ ?>
+<?php elseif ($tab === 'edit'): ?>
+  <?php
+    $sub = $subjects[$who];
+    $isRole = $sub['type'] === 'role';
+    $cells = Rbac::currentCells($pdo, $sub['type'], $sub['key']);
+    $roleBase = $isRole ? [] : Rbac::currentCells($pdo, 'role', 'employee');
+  ?>
+  <div class="pm2-who" role="tablist" aria-label="Choose what to edit">
+    <?php foreach ($subjects as $key => $s): ?>
+      <a class="pm2-pill<?= $who === $key ? ' on' : '' ?>" href="/admin/permissions.php?tab=edit&amp;who=<?= h(rawurlencode($key)) ?>">
+        <small><?= h($s['kind']) ?></small><b><?= h($s['label']) ?></b>
+      </a>
+    <?php endforeach; ?>
+  </div>
 
-    <h2 class="um-section-heading">Employee Rank Permissions</h2>
-    <p class="um-section-description">
-        Configure what each rank can do. Its data scope is automatically determined by its assigned responsibility.
-    </p>
+  <div class="pm2-card">
+    <div class="pm2-bar">
+      <div>
+        <h2><?= h($sub['label']) ?> <span class="pm2-tag<?= $isRole ? '' : ' pm2-tag-rank' ?>"><?= h($sub['scopeText']) ?></span></h2>
+        <p class="pm2-sub"><?= h($sub['desc']) ?></p>
+        <p class="pm2-sub" style="margin-top:6px">
+          <?php if ($isRole): ?>
+            Click an action to turn it <b>on</b> or <b>off</b>.
+          <?php else: ?>
+            Click an action to cycle: <b>Inherit</b> (use the Employee role) &rarr; <b>Allow</b> (add it) &rarr; <b>Deny</b> (block it even if the role allows it).
+          <?php endif; ?>
+        </p>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <input class="pm2-search" id="pmSearch" type="search" placeholder="Find a module..." aria-label="Find a module">
+        <form method="post" id="pmResetForm" style="margin:0">
+          <?= csrf_field() ?>
+          <input type="hidden" name="op" value="reset">
+          <input type="hidden" name="subject" value="<?= h($who) ?>">
+          <button class="pm2-btn danger" type="submit">Reset to defaults</button>
+        </form>
+      </div>
+    </div>
+  </div>
 
-    <section class="um-role-grid">
+  <form method="post" id="pmForm" class="pm2-card" autocomplete="off">
+    <?= csrf_field() ?>
+    <input type="hidden" name="op" value="save">
+    <input type="hidden" name="subject" value="<?= h($who) ?>">
 
-        <?php foreach ($configurations as $config): ?>
-            <?php if ($config['type'] !== 'rank') continue; ?>
+    <?php foreach ($groups as $groupName => $mods): ?>
+      <div class="pm2-group">
+        <div class="pm2-grouphead"><?= h($groupName) ?></div>
+        <?php foreach ($mods as $moduleKey => $def): ?>
+          <?php if (Rbac::isAdminOnly($moduleKey)): ?>
+            <div class="pm2-row pm2-adminonly" data-search="<?= h(strtolower($def['label'] . ' ' . $def['description'])) ?>">
+              <div class="pm2-mod"><?= h($def['label']) ?><small><?= h($def['description']) ?></small></div>
+              <div class="pm2-lock"><i class="bi bi-lock"></i> Admin only. Cannot be granted to HR, employees or ranks.</div>
+              <div></div>
+            </div>
+            <?php continue; ?>
+          <?php endif; ?>
 
-            <?php
-            $enabledCount = 0;
+          <div class="pm2-row" data-module="<?= h($moduleKey) ?>"
+               data-search="<?= h(strtolower($def['label'] . ' ' . $def['description'] . ' ' . implode(' ', array_map(fn($a) => $a[0] . ' ' . $a[1], $def['actions'])))) ?>">
+            <div class="pm2-mod"><?= h($def['label']) ?><small><?= h($def['description']) ?></small></div>
 
-            foreach ($modules as $module) {
-                if (
-                    (bool) $module['is_active'] &&
-                    isset($rankExisting[$config['key']][$module['module_key']])
-                ) {
-                    $enabledCount++;
-                }
-            }
-            ?>
+            <div class="pm2-chips">
+              <?php foreach ($def['actions'] as $action => $meta): ?>
+                <?php
+                  $state = $cells[$moduleKey][$action];
+                  $isSens = in_array($action, $sensitive[$moduleKey] ?? [], true);
+                  $name = 'cell[' . $moduleKey . '][' . $action . ']';
+                  $locked = $isRole && $moduleKey === 'dashboard' && $action === 'view';
+                  $common = 'data-module-label="' . h($def['label']) . '" data-action-label="' . h($meta[0]) . '" data-sens="' . ($isSens ? '1' : '0') . '" data-initial="' . h($state) . '"';
+                ?>
+                <?php if ($isRole): ?>
+                  <label class="pm2-chip" title="<?= h($meta[1]) ?>">
+                    <input type="hidden" name="<?= h($name) ?>" value="<?= $locked ? 'allow' : 'none' ?>">
+                    <input type="checkbox" name="<?= h($name) ?>" value="allow" <?= $state === 'allow' ? 'checked' : '' ?> <?= $locked ? 'disabled' : '' ?> <?= $common ?>>
+                    <i class="bi bi-check2"></i><span><?= h($meta[0]) ?></span>
+                    <?php if ($isSens): ?><i class="bi bi-exclamation-triangle-fill pm2-warn" title="Powerful action"></i><?php endif; ?>
+                  </label>
+                <?php else: ?>
+                  <?php $inheritedOn = ($roleBase[$moduleKey][$action] ?? 'none') === 'allow'; ?>
+                  <button type="button" class="pm2-chip pm2-tri" title="<?= h($meta[1]) ?>" data-inherited="<?= $inheritedOn ? '1' : '0' ?>" <?= $common ?> data-state="<?= h($state) ?>">
+                    <input type="hidden" name="<?= h($name) ?>" value="<?= h($state) ?>">
+                    <i class="bi"></i><span><?= h($meta[0]) ?></span>
+                    <?php if ($isSens): ?><i class="bi bi-exclamation-triangle-fill pm2-warn" title="Powerful action"></i><?php endif; ?>
+                  </button>
+                <?php endif; ?>
+              <?php endforeach; ?>
+            </div>
 
-            <article class="um-role-card">
-                <div class="um-role-top">
-                    <div>
-                        <h2><?= h($config['title']) ?></h2>
-                        <p><?= h($config['description']) ?></p>
-                    </div>
-
-                    <span class="um-role-count">
-                        <?= number_format($enabledCount) ?> modules
-                    </span>
-                </div>
-
-                <div class="um-role-bottom">
-                    <span><?= h($config['scope_label']) ?></span>
-
-                    <button
-                        type="button"
-                        class="primary-button pm-open"
-                        data-modal="permissionModal_<?= h($config['type'] . '_' . $config['key']) ?>">
-                        Configure
-                    </button>
-                </div>
-            </article>
+            <div class="pm2-mini">
+              <?php if ($isRole): ?>
+                <button type="button" data-row="all">All</button>
+                <button type="button" data-row="none">None</button>
+              <?php else: ?>
+                <button type="button" data-row="inherit">Clear</button>
+              <?php endif; ?>
+            </div>
+          </div>
         <?php endforeach; ?>
+      </div>
+    <?php endforeach; ?>
+  </form>
 
-    </section>
+  <div class="pm2-savebar" id="pmBar" hidden>
+    <span id="pmCount" style="font-weight:600"></span>
+    <button type="button" class="pm2-btn" id="pmDiscard">Discard</button>
+    <button type="button" class="pm2-btn primary" id="pmReview">Review &amp; save</button>
+  </div>
 
-    <section class="um-info-panel">
-        <h2>How permission settings work</h2>
+  <dialog class="pm2-dialog" id="pmDialog">
+    <div class="pm2-dhead">
+      <h3>Review changes to <?= h($sub['label']) ?></h3>
+      <p class="pm2-sub" style="margin-top:4px">These apply immediately to everyone with this <?= $isRole ? 'role' : 'rank' ?>.</p>
+    </div>
+    <ul class="pm2-dlist" id="pmList"></ul>
+    <div class="pm2-dfoot">
+      <button type="button" class="pm2-btn" id="pmCancel">Keep editing</button>
+      <button type="button" class="pm2-btn primary" id="pmConfirm">Save changes</button>
+    </div>
+  </dialog>
 
-        <div class="um-info-grid">
-            <div class="um-info-item">
-                <strong>System roles</strong>
-                <span>HR and Employee receive general module and action permissions.</span>
-            </div>
+  <script>
+  (function () {
+    var form = document.getElementById('pmForm');
+    var bar = document.getElementById('pmBar');
+    var count = document.getElementById('pmCount');
+    var dlg = document.getElementById('pmDialog');
+    var list = document.getElementById('pmList');
+    var isRole = <?= $isRole ? 'true' : 'false' ?>;
+    var dirty = false;
 
-            <div class="um-info-item">
-                <strong>Manager</strong>
-                <span>Allowed actions apply to the Manager's assigned department.</span>
-            </div>
+    function stateOf(el) {
+      if (el.matches('input[type=checkbox]')) { return el.checked ? 'allow' : 'none'; }
+      return el.getAttribute('data-state');
+    }
+    function paintTri(btn) {
+      var s = btn.getAttribute('data-state');
+      var inh = btn.getAttribute('data-inherited') === '1';
+      var icon = btn.querySelector('i.bi');
+      btn.classList.remove('is-on', 'is-deny', 'is-inherit-on');
+      icon.className = 'bi';
+      if (s === 'allow') { btn.classList.add('is-on'); icon.classList.add('bi-check2'); }
+      else if (s === 'deny') { btn.classList.add('is-deny'); icon.classList.add('bi-slash-circle'); }
+      else if (inh) { btn.classList.add('is-inherit-on'); icon.classList.add('bi-check2'); }
+      else { icon.classList.add('bi-dash'); }
+      btn.querySelector('input').value = s;
+    }
+    function controls() { return Array.prototype.slice.call(form.querySelectorAll('input[type=checkbox][data-initial], button.pm2-tri')); }
 
-            <div class="um-info-item">
-                <strong>Team Leader</strong>
-                <span>Allowed actions apply to the Team Leader's assigned team.</span>
-            </div>
+    function changes() {
+      var out = [];
+      controls().forEach(function (el) {
+        var now = stateOf(el), was = el.getAttribute('data-initial');
+        var chip = el.closest('.pm2-chip');
+        if (now !== was) {
+          out.push({ module: el.getAttribute('data-module-label'), action: el.getAttribute('data-action-label'), from: was, to: now, sens: el.getAttribute('data-sens') === '1' });
+          chip.classList.add('is-changed');
+        } else { chip.classList.remove('is-changed'); }
+      });
+      return out;
+    }
+    function refresh() {
+      var c = changes();
+      dirty = c.length > 0;
+      bar.hidden = !dirty;
+      count.textContent = c.length + ' unsaved change' + (c.length === 1 ? '' : 's');
+    }
 
-            <div class="um-info-item">
-                <strong>Employee rank</strong>
-                <span>Allowed actions apply to the employee's own records.</span>
-            </div>
+    controls().forEach(function (el) {
+      if (el.matches('button')) {
+        paintTri(el);
+        el.addEventListener('click', function () {
+          var order = ['inherit', 'allow', 'deny'];
+          var next = order[(order.indexOf(el.getAttribute('data-state')) + 1) % 3];
+          el.setAttribute('data-state', next);
+          paintTri(el); refresh();
+        });
+      } else {
+        el.addEventListener('change', refresh);
+      }
+    });
 
-            <div class="um-info-item">
-                <strong>Allow / Deny</strong>
-                <span>Allow grants the selected action. Deny prevents that action.</span>
-            </div>
+    form.querySelectorAll('[data-row]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var row = b.closest('.pm2-row'), mode = b.getAttribute('data-row');
+        row.querySelectorAll('input[type=checkbox]:not(:disabled)').forEach(function (cb) { cb.checked = (mode === 'all'); });
+        row.querySelectorAll('button.pm2-tri').forEach(function (t) { t.setAttribute('data-state', 'inherit'); paintTri(t); });
+        refresh();
+      });
+    });
 
-            <div class="um-info-item">
-                <strong>Admin</strong>
-                <span>Administrator access remains protected and is not configured here.</span>
-            </div>
-        </div>
-    </section>
+    document.getElementById('pmSearch').addEventListener('input', function (e) {
+      var q = e.target.value.trim().toLowerCase();
+      form.querySelectorAll('.pm2-row').forEach(function (r) { r.hidden = q !== '' && (r.getAttribute('data-search') || '').indexOf(q) === -1; });
+      form.querySelectorAll('.pm2-group').forEach(function (g) {
+        var any = Array.prototype.some.call(g.querySelectorAll('.pm2-row'), function (r) { return !r.hidden; });
+        g.hidden = !any;
+      });
+    });
 
-</div>
+    document.getElementById('pmReview').addEventListener('click', function () {
+      var c = changes();
+      list.innerHTML = '';
+      c.forEach(function (x) {
+        var li = document.createElement('li');
+        if (x.sens && x.to !== 'none' && x.to !== 'inherit') { li.className = 'warn'; }
+        li.innerHTML = '<strong></strong><span class="pm2-arrow">&rsaquo;</span><span class="a"></span><span style="margin-left:auto"><span class="f"></span> <span class="pm2-arrow">&rarr;</span> <span class="t"></span></span>';
+        li.querySelector('strong').textContent = x.module;
+        li.querySelector('.a').textContent = x.action + (x.sens ? ' (powerful)' : '');
+        li.querySelector('.f').textContent = x.from;
+        var t = li.querySelector('.t'); t.textContent = x.to; t.className = 't pm2-to-' + x.to;
+        list.appendChild(li);
+      });
+      dlg.showModal();
+    });
+    document.getElementById('pmCancel').addEventListener('click', function () { dlg.close(); });
+    document.getElementById('pmConfirm').addEventListener('click', function () { dirty = false; form.submit(); });
+    document.getElementById('pmDiscard').addEventListener('click', function () { dirty = false; location.reload(); });
+    document.getElementById('pmResetForm').addEventListener('submit', function (e) {
+      if (!confirm('Restore the default permissions for <?= h($sub['label']) ?>? Your changes for this <?= $isRole ? 'role' : 'rank' ?> will be replaced.')) { e.preventDefault(); } else { dirty = false; }
+    });
+    window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+    refresh();
+  })();
+  </script>
 
-<!-- CONFIGURATION MODALS -->
+<?php // ════════════════════════ CHECK A USER ════════════════════════ ?>
+<?php elseif ($tab === 'check'): ?>
+  <?php
+    $users = $pdo->query("
+        SELECT u.id, u.username, u.role, u.status, e.first_name, e.last_name, e.`rank` AS emp_rank, d.name AS dept
+        FROM users u
+        LEFT JOIN employees e ON e.id = u.employee_id
+        LEFT JOIN departments d ON d.id = e.department_id
+        ORDER BY FIELD(u.role, 'admin', 'hr', 'employee'), u.username
+        LIMIT 600
+    ")->fetchAll(PDO::FETCH_ASSOC);
 
-<?php foreach ($configurations as $config): ?>
+    $uid = (int) ($_GET['user'] ?? 0);
+    $picked = null;
+    foreach ($users as $u) {
+        if ((int) $u['id'] === $uid) { $picked = $u; break; }
+    }
+  ?>
+  <div class="pm2-card">
+    <h2>Check what one account can do</h2>
+    <p class="pm2-sub">Pick a real user to see exactly what they can do and which pages they can open. Nothing here changes any access.</p>
+    <form method="get" class="pm2-pick" style="margin-top:12px">
+      <input type="hidden" name="tab" value="check">
+      <select name="user" onchange="this.form.submit()" aria-label="Choose a user">
+        <option value="">Choose a user...</option>
+        <?php foreach ($users as $u): ?>
+          <?php
+            $nm = trim(($u['first_name'] ?? '') . ' ' . ($u['last_name'] ?? ''));
+            $roleLabel = $u['role'] === 'employee' ? 'employee / ' . str_replace('_', ' ', (string) ($u['emp_rank'] ?? 'employee')) : $u['role'];
+          ?>
+          <option value="<?= (int) $u['id'] ?>" <?= $picked && (int) $picked['id'] === (int) $u['id'] ? 'selected' : '' ?>>
+            <?= h($u['username'] . ($nm !== '' ? ' - ' . $nm : '') . ' (' . $roleLabel . ')' . ($u['status'] !== 'Active' ? ' [' . $u['status'] . ']' : '')) ?>
+          </option>
+        <?php endforeach; ?>
+      </select>
+      <noscript><button class="pm2-btn primary" type="submit">Check</button></noscript>
+    </form>
+  </div>
 
+  <?php if ($picked): ?>
     <?php
-    $configId = 'permissionModal_' . $config['type'] . '_' . $config['key'];
+      $pRole = Rbac::normalizeRole($picked['role']);
+      $pRank = $pRole === 'employee' ? Rbac::normalizeRank($picked['emp_rank'] ?? 'employee') : null;
+      $pEff = Rbac::effective($pdo, $pRole, $pRank ?? 'employee');
+      $pBase = ($pRole === 'employee' && $pRank !== 'employee') ? Rbac::effective($pdo, 'employee', 'employee') : null;
 
-    $currentData = $config['type'] === 'role'
-        ? ($roleExisting[$config['key']] ?? [])
-        : ($rankExisting[$config['key']] ?? []);
+      $open = [];
+      $closed = [];
+      foreach (RbacPages::ALL as $pg) {
+          if (RbacPages::canOpenAs($pdo, $pRole, $pRank, $pg)) { $open[] = $pg; } else { $closed[] = $pg; }
+      }
+      $granted = 0;
+      foreach ($pEff as $mod => $acts) { foreach ($acts as $sc) { if ($sc !== 'none') { $granted++; } } }
     ?>
-
-    <div
-        class="permission-modal"
-        id="<?= h($configId) ?>"
-        aria-hidden="true">
-
-        <div
-            class="pm-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="<?= h($configId) ?>_title">
-
-            <div class="pm-modal-head">
-                <div>
-                    <h2 id="<?= h($configId) ?>_title">
-                        Configure <?= h($config['title']) ?>
-                    </h2>
-
-                    <p>
-                        <?= $config['type'] === 'rank'
-                            ? 'Configure allowed actions within the assigned data scope.'
-                            : 'Choose modules and configure allowed actions.' ?>
-                    </p>
-                </div>
-
-                <button
-                    type="button"
-                    class="pm-close"
-                    data-close-modal="<?= h($configId) ?>"
-                    aria-label="Close modal">
-                    &times;
-                </button>
-            </div>
-
-            <form method="POST" class="pm-role-form">
-
-                <?= csrf_field() ?>
-
-                <input type="hidden" name="config_type" value="<?= h($config['type']) ?>">
-                <input type="hidden" name="config_key" value="<?= h($config['key']) ?>">
-
-                <div class="pm-modal-body">
-
-                    <div class="pm-section-title">Module access</div>
-
-                    <p class="pm-section-description">
-                        Enable the modules this configuration can access.
-                        Open Permissions to allow or deny individual actions.
-                    </p>
-
-                    <div class="pm-module-list">
-
-                        <?php foreach ($modules as $module): ?>
-
-                            <?php
-                            $moduleKey = $module['module_key'];
-                            // Dashboard is not configurable through the permission editor.
-                            if ($moduleKey === 'dashboard') {
-                                continue;
-                            }
-                            $isActive = (bool) $module['is_active'];
-
-                            $hasModuleAccess = isset($currentData[$moduleKey]);
-                            ?>
-
-                            <article class="pm-module-card">
-
-                                <div class="pm-module-row">
-
-                                    <label class="pm-module-check">
-                                        <input
-                                            type="checkbox"
-                                            name="module_enabled[<?= h($moduleKey) ?>]"
-                                            value="1"
-                                            class="pm-module-checkbox"
-                                            <?= $hasModuleAccess && $isActive ? 'checked' : '' ?>
-                                            <?= !$isActive ? 'disabled' : '' ?>>
-
-                                        <span><?= h($module['module_name']) ?></span>
-                                    </label>
-
-                                    <div class="pm-module-actions">
-
-                                        <?php if (!$isActive): ?>
-                                            <span class="pm-module-status">Inactive module</span>
-                                        <?php else: ?>
-                                            <span class="pm-module-status">
-                                                <?= $hasModuleAccess ? 'Enabled' : 'Disabled' ?>
-                                            </span>
-
-                                            <button
-                                                type="button"
-                                                class="pm-permission-toggle"
-                                                disabled>
-                                                Permissions
-                                            </button>
-                                        <?php endif; ?>
-
-                                    </div>
-
-                                </div>
-
-                                <?php if ($isActive): ?>
-
-                                    <div class="pm-module-editor">
-
-                                        <p class="pm-editor-heading">
-                                            Allowed actions — <?= h($module['module_name']) ?>
-                                        </p>
-
-                                        <?php if ($config['type'] === 'rank'): ?>
-                                            <p class="pm-fixed-scope">
-                                                Data scope: <strong><?= h($config['scope_label']) ?></strong>
-                                            </p>
-                                        <?php else: ?>
-                                            <p class="pm-fixed-scope">
-                                                Data scope: <strong>General access</strong>
-                                            </p>
-                                        <?php endif; ?>
-
-                                        <div class="pm-permission-grid">
-
-                                            <?php foreach ($actions as $actionKey => $actionLabel): ?>
-
-                                                <?php
-                                                if ($config['type'] === 'role') {
-                                                    $currentValue =
-                                                        ($currentData[$moduleKey][$actionKey] ?? 'none') !== 'none'
-                                                        ? 'allow'
-                                                        : 'deny';
-                                                } else {
-                                                    $currentValue =
-                                                        $currentData[$moduleKey][$actionKey]['effect'] ?? 'deny';
-                                                }
-                                                ?>
-
-                                                <div class="pm-action-option">
-
-                                                    <label for="<?= h($configId . '_' . $moduleKey . '_' . $actionKey) ?>">
-                                                        <?= h($actionLabel) ?>
-                                                    </label>
-
-                                                    <input
-                                                        type="checkbox"
-                                                        id="<?= h($configId . '_' . $moduleKey . '_' . $actionKey) ?>"
-                                                        name="actions[<?= h($moduleKey) ?>][<?= h($actionKey) ?>]"
-                                                        value="allow"
-                                                        <?= $currentValue === 'allow' ? 'checked' : '' ?>
-                                                        aria-label="<?= h($actionLabel) ?> permission">
-
-                                                </div>
-
-                                            <?php endforeach; ?>
-
-                                        </div>
-
-                                        <p class="pm-section-description" style="margin:12px 0 0;">
-                                            Checked means Allowed. Unchecked means Denied.
-                                        </p>
-
-                                    </div>
-
-                                <?php endif; ?>
-
-                            </article>
-
-                        <?php endforeach; ?>
-
-                    </div>
-                </div>
-
-                <div class="pm-modal-foot">
-
-                    <button
-                        type="button"
-                        class="button"
-                        data-close-modal="<?= h($configId) ?>">
-                        Cancel
-                    </button>
-
-                    <button type="submit" class="primary-button">
-                        Save Changes
-                    </button>
-
-                </div>
-
-            </form>
-        </div>
+    <div class="pm2-kpis">
+      <div class="pm2-kpi"><b><?= h(ucfirst($pRole)) ?><?= $pRank && $pRank !== 'employee' ? ' + ' . h(ucwords(str_replace('_', ' ', $pRank))) : '' ?></b><span>Role<?= $pRole === 'employee' ? ' and rank' : '' ?></span></div>
+      <div class="pm2-kpi"><b><?= (int) $granted ?></b><span>Allowed actions</span></div>
+      <div class="pm2-kpi"><b><?= count($open) ?> / <?= count(RbacPages::ALL) ?></b><span>Pages they can open</span></div>
+      <div class="pm2-kpi"><b><?= h($picked['status']) ?></b><span>Account status<?= $picked['status'] !== 'Active' ? ' (cannot sign in)' : '' ?></span></div>
     </div>
 
-<?php endforeach; ?>
+    <div class="pm2-card">
+      <h2>Allowed actions</h2>
+      <div class="pm2-scroll" style="margin-top:10px">
+        <table class="pm2-table" style="min-width:560px">
+          <thead><tr><th>Module</th><th>What they can do</th></tr></thead>
+          <tbody>
+          <?php foreach ($groups as $groupName => $mods): foreach ($mods as $moduleKey => $def): ?>
+            <tr>
+              <td class="pm2-mod"><?= h($def['label']) ?></td>
+              <td><?= $renderChips($pEff, $moduleKey, $pBase) ?></td>
+            </tr>
+          <?php endforeach; endforeach; ?>
+          </tbody>
+        </table>
+      </div>
+    </div>
 
-<script>
-    document.addEventListener('DOMContentLoaded', function() {
+    <div class="pm2-card">
+      <h2>Pages they can open</h2>
+      <div class="pm2-pages">
+        <?php foreach ($open as $pg): ?><a href="<?= h($pg[0]) ?>"><i class="bi bi-check-circle-fill pm2-yes"></i><?= h($pg[1]) ?></a><?php endforeach; ?>
+      </div>
+      <h2 style="margin-top:18px">Pages they cannot open</h2>
+      <div class="pm2-pages">
+        <?php foreach ($closed as $pg): ?><span title="Needs <?= h((Rbac::CATALOG[$pg[2]]['label'] ?? $pg[2]) . ' > ' . (Rbac::CATALOG[$pg[2]]['actions'][$pg[3]][0] ?? $pg[3])) ?>"><i class="bi bi-slash-circle"></i><?= h($pg[1]) ?></span><?php endforeach; ?>
+      </div>
+    </div>
+  <?php endif; ?>
 
-        function openModal(modalId) {
-            const modal = document.getElementById(modalId);
+<?php // ════════════════════════ PAGE MAP ════════════════════════ ?>
+<?php elseif ($tab === 'pages'): ?>
+  <div class="pm2-note">
+    <div><b>How to read this</b>Each page needs one permission (module &rsaquo; action) at a minimum data level. A tick means that kind of account passes.</div>
+    <div><b>Data level</b><em>all</em> = every employee, <em>department</em>, <em>team</em> = direct reports, <em>own</em> = only yourself. A wider level always passes a narrower page.</div>
+  </div>
+  <div class="pm2-scroll">
+    <table class="pm2-table">
+      <thead>
+        <tr>
+          <th>Page</th><th>Needs</th><th>At least</th>
+          <?php foreach (RbacPages::SUBJECTS as $s): ?><th style="text-align:center"><?= h($s[2]) ?></th><?php endforeach; ?>
+        </tr>
+      </thead>
+      <tbody>
+      <?php
+        $lastPortal = '';
+        foreach (RbacPages::ALL as $pg):
+          if ($pg[6] !== $lastPortal):
+            $lastPortal = $pg[6];
+      ?>
+        <tr class="pm2-grp"><td colspan="<?= 3 + count(RbacPages::SUBJECTS) ?>"><?= h($lastPortal) ?></td></tr>
+      <?php endif; ?>
+        <tr>
+          <td class="pm2-mod"><a href="<?= h($pg[0]) ?>" style="color:inherit"><?= h($pg[1]) ?></a><small><?= h($pg[0]) ?></small></td>
+          <td><?= h((Rbac::CATALOG[$pg[2]]['label'] ?? $pg[2]) . ' › ' . (Rbac::CATALOG[$pg[2]]['actions'][$pg[3]][0] ?? $pg[3])) ?></td>
+          <td><?= h($scopeText[$pg[4]] ?? $pg[4]) ?></td>
+          <?php foreach (array_keys(RbacPages::SUBJECTS) as $sk): ?>
+            <td style="text-align:center"><?= RbacPages::canOpen($pdo, $sk, $pg) ? '<span class="pm2-yes" aria-label="can open">&#10003;</span>' : '<span class="pm2-no" aria-label="cannot open">&mdash;</span>' ?></td>
+          <?php endforeach; ?>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table>
+  </div>
 
-            if (!modal) return;
+<?php // ════════════════════════ HISTORY ════════════════════════ ?>
+<?php else: ?>
+  <?php
+    $hist = [];
+    try {
+        $hist = $pdo->query("
+            SELECT a.id, a.details, a.created_at, u.username
+            FROM audit_logs a
+            LEFT JOIN users u ON u.id = a.actor_user_id
+            WHERE a.entity_type = 'rbac_permissions'
+            ORDER BY a.id DESC
+            LIMIT 60
+        ")->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        error_log('permissions history failed: ' . $e->getMessage());
+    }
+  ?>
+  <div class="pm2-card">
+    <h2>Change history</h2>
+    <p class="pm2-sub">Every save and reset made on this page. The full trail is in Audit Trail.</p>
+    <?php if (!$hist): ?>
+      <p class="pm2-sub" style="margin-top:12px">No changes recorded yet.</p>
+    <?php else: ?>
+      <div class="pm2-hist" style="margin-top:12px">
+        <?php foreach ($hist as $row): ?>
+          <?php $d = json_decode((string) $row['details'], true) ?: []; $lines = is_array($d['changes'] ?? null) ? $d['changes'] : []; ?>
+          <details>
+            <summary>
+              <span><?= h($d['message'] ?? 'Permissions changed.') ?></span>
+              <small><?= h($row['username'] ?? 'unknown') ?> &middot; <?= h($row['created_at']) ?></small>
+            </summary>
+            <?php if ($lines): ?><ul><?php foreach ($lines as $ln): ?><li><?= h($ln) ?></li><?php endforeach; ?></ul><?php endif; ?>
+          </details>
+        <?php endforeach; ?>
+      </div>
+    <?php endif; ?>
+  </div>
+<?php endif; ?>
 
-            modal.classList.add('is-open');
-            modal.setAttribute('aria-hidden', 'false');
-            document.body.style.overflow = 'hidden';
-        }
-
-        function closeModal(modalId) {
-            const modal = document.getElementById(modalId);
-
-            if (!modal) return;
-
-            modal.classList.remove('is-open');
-            modal.setAttribute('aria-hidden', 'true');
-            document.body.style.overflow = '';
-        }
-
-        // Open modal.
-        document.querySelectorAll('.pm-open').forEach(function(button) {
-            button.addEventListener('click', function() {
-                openModal(button.dataset.modal);
-            });
-        });
-
-        // Close buttons and Cancel buttons.
-        document.querySelectorAll('[data-close-modal]').forEach(function(button) {
-            button.addEventListener('click', function() {
-                closeModal(button.dataset.closeModal);
-            });
-        });
-
-        // Close when clicking the backdrop.
-        document.querySelectorAll('.permission-modal').forEach(function(modal) {
-            modal.addEventListener('click', function(event) {
-                if (event.target === modal) {
-                    closeModal(modal.id);
-                }
-            });
-        });
-
-        // Close with Escape.
-        document.addEventListener('keydown', function(event) {
-            if (event.key === 'Escape') {
-                const openModal = document.querySelector('.permission-modal.is-open');
-
-                if (openModal) {
-                    closeModal(openModal.id);
-                }
-            }
-        });
-
-        // Enable or disable each module's permission controls.
-        document.querySelectorAll('.pm-module-card').forEach(function(card) {
-
-            const checkbox = card.querySelector('.pm-module-checkbox');
-            const toggle = card.querySelector('.pm-permission-toggle');
-            const editor = card.querySelector('.pm-module-editor');
-            const status = card.querySelector('.pm-module-status');
-
-            if (!checkbox || !toggle || !editor || !status) return;
-
-            function updateModuleState() {
-                const enabled = checkbox.checked;
-
-                toggle.disabled = !enabled;
-                status.textContent = enabled ? 'Enabled' : 'Disabled';
-
-                if (!enabled) {
-                    editor.classList.remove('is-visible');
-                    toggle.textContent = 'Permissions';
-                }
-            }
-
-            checkbox.addEventListener('change', updateModuleState);
-
-            toggle.addEventListener('click', function() {
-                if (toggle.disabled) return;
-
-                const visible = editor.classList.toggle('is-visible');
-
-                toggle.textContent = visible ?
-                    'Hide permissions' :
-                    'Permissions';
-            });
-
-            updateModuleState();
-        });
-
-    });
-</script>
-
+</div>
 </main>
 </body>
-
 </html>
