@@ -3,7 +3,7 @@
 
 require_once __DIR__ . '/../authentication/guard.php';
 
-$account = require_access();
+$account = require_access('backup_management', 'view', 'all', ['admin']);
 
 if (!Rbac::canManageBackups($account['role'] ?? '')) {
     guard_forbidden(
