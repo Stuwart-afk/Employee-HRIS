@@ -11,11 +11,10 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     @session_start();
 }
 
-$role = strtolower(trim((string)($_SESSION['role'] ?? 'employee')));
-if (!in_array($role, ['hr', 'admin', 'manager'], true)) {
-    header('Location: /employee/dashboard.php');
-    exit;
-}
+$account = require_access('attendance', 'view', 'all', ['admin', 'hr']);
+$role = $account['role'];
+// every POST on this page approves or rejects overtime
+rbac_gate_post('attendance', [], null, 'approve', 'all');
 
 $reviewerName = trim((string)($_SESSION['full_name'] ?? $_SESSION['username'] ?? strtoupper($role)));
 
