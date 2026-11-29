@@ -14,7 +14,8 @@ header('Cache-Control: no-store, no-cache, must-revalidate');
 
 $rawRole = strtolower(trim((string)($_SESSION['role'] ?? '')));
 $isHrOrAdmin = in_array($rawRole, ['admin', 'hr'], true);
-$isAllowed = in_array($rawRole, ['employee', 'staff', 'user', 'manager'], true) || $isHrOrAdmin;
+// "manager" is a rank, not a role: managers sign in with the employee role.
+$isAllowed = $rawRole === 'employee' || $isHrOrAdmin;
 
 if (!$isAllowed) {
     http_response_code(401);
