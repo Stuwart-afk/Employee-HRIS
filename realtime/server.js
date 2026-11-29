@@ -27,7 +27,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 const MAX_BODY_BYTES = 64 * 1024;
 const PUBLISH_MAX_SKEW_SECONDS = 300;      // reject replayed/old publish calls
 const HEARTBEAT_MS = 30_000;
-const CHANNEL_RE = /^(hr|employee:\d{1,18})$/;
+const CHANNEL_RE = /^(hr|admin|employee:\d{1,18})$/;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -206,9 +206,12 @@ async function handlePublish(req, res) {
 }
 
 function renderMetrics() {
-  const byRole = new Map([['employee', 0], ['hr', 0]]);
+  const byRole = new Map([['employee', 0], ['hr', 0], ['admin', 0]]);
   for (const ws of wss.clients) {
-    const role = ws.claims && ws.claims.ch.includes('hr') ? 'hr' : 'employee';
+    // Admin sockets also hold "hr", so they keep counting as "hr" (existing
+    // Grafana graphs stay the same); "admin" only shows accounts without "hr".
+    const role = ws.claims && ws.claims.ch.includes('hr') ? 'hr'
+      : (ws.claims && ws.claims.ch.includes('admin') ? 'admin' : 'employee');
     byRole.set(role, byRole.get(role) + 1);
   }
   const lines = [

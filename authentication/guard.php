@@ -247,8 +247,8 @@ function guard_account(PDO $pdo): ?array
         if (empty($accountCheck['allowed'])) {
             error_log(
                 'HRIS account guard denied user ID ' .
-                $uid . ': ' .
-                ($accountCheck['reason'] ?? 'Account not allowed.')
+                    $uid . ': ' .
+                    ($accountCheck['reason'] ?? 'Account not allowed.')
             );
 
             return null;
@@ -313,22 +313,31 @@ function require_access(
     // Make actor/request metadata available to database-level audit triggers.
     guard_bind_audit_context($pdo, (int)$account['user_id']);
 
-    // Update last activity for the online users widget.
-    // config/database.php already handles adding this column.
-    try {
-        $pdo->prepare("
-            UPDATE users
-            SET last_activity = NOW()
-            WHERE id = ?
-        ")->execute([
-            $account['user_id']
-        ]);
+    // Realtime: any state-changing request tells open admin dashboards to
+    // refresh. Sent after the response finishes; never throws.
+    if (in_array(strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET')), ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+        try {
+            require_once __DIR__ . '/../classes/Realtime.php';
+            Realtime::dashboardChanged();
+        } catch (Throwable $e) {
+            // realtime must never break a page
+        }
+    }
 
+    // Update last activity for the online users widget.
+    // Audit triggers are paused for this housekeeping write only, otherwise
+    // every page view would add a "db.update users" row to audit_logs.
+    try {
+        $pdo->exec('SET @hris_audit_suspended = 1');
+        $pdo->prepare('UPDATE users SET last_activity = NOW() WHERE id = ?')
+            ->execute([$account['user_id']]);
     } catch (Throwable $e) {
-        error_log(
-            'guard last_activity update failed: ' .
-            $e->getMessage()
-        );
+        error_log('guard last_activity update failed: ' . $e->getMessage());
+    } finally {
+        try {
+            $pdo->exec('SET @hris_audit_suspended = 0');
+        } catch (Throwable $e) {
+        }
     }
 
     // Check allowed portal roles.
@@ -486,10 +495,10 @@ function guard_bind_audit_context(PDO $pdo, int $userId): void
 
         $pdo->exec(
             'SET @hris_actor_user_id = ' . (int)$userId .
-            ', @hris_request_id = ' . $requestId .
-            ', @hris_route = ' . $route .
-            ', @hris_ip = ' . $ip .
-            ', @hris_audit_suspended = 0'
+                ', @hris_request_id = ' . $requestId .
+                ', @hris_route = ' . $route .
+                ', @hris_ip = ' . $ip .
+                ', @hris_audit_suspended = 0'
         );
     } catch (Throwable $e) {
         error_log('HRIS audit context binding failed: ' . $e->getMessage());

@@ -11,6 +11,7 @@
  *    the WebSocket. It lists the only channels the user may hear:
  *        employee  -> "employee:<employees.id>"  (their own requests only)
  *        hr/admin  -> "hr"                        (all requests)
+ *        admin     -> "admin"                     (dashboard change signals)
  *
  * Configuration (first match wins):
  *   1. env HRIS_REALTIME_SECRET [+ HRIS_REALTIME_PUBLISH_URL, HRIS_REALTIME_PORT]
@@ -25,8 +26,16 @@ final class Realtime
     /** A manager's token lists one channel per team member; keep it small. */
     private const MAX_TEAM_CHANNELS = 100;
     private const PUBLISH_TIMEOUT_SECONDS = 1.0;
+    /** After a failed publish, the queued admin-dashboard signals are skipped
+     *  for this long, so a stopped realtime server can never slow down pages.
+     *  Direct publish() calls (leave notifications) are never skipped. */
+    private const BREAKER_SECONDS = 20;
+    private const MAX_MERGED_ITEMS = 10;
 
     private static ?array $config = null;
+    /** Events queued by publishDeferred(), sent once the request is finished. */
+    private static array $deferred = [];
+    private static bool $shutdownRegistered = false;
 
     public static function config(): array
     {
@@ -67,7 +76,10 @@ final class Realtime
         if ($role === 'employee' && !empty($session['employee_id'])) {
             return ['employee:' . (int)$session['employee_id']];
         }
-        if ($role === 'hr' || $role === 'admin') {
+        if ($role === 'admin') {
+            return ['hr', 'admin'];
+        }
+        if ($role === 'hr') {
             return ['hr'];
         }
         return [];
@@ -89,29 +101,45 @@ final class Realtime
      *   team (manager)    -> "employee:<id>" per report their team's events only
      *   own  (employee)   -> "employee:<own id>"       their own events only
      *   none              -> no channel
+     * plus "admin" for accounts that may open the admin dashboard.
      * A manager's list is capped so the token stays small.
      *
      * @return string[]
      */
     public static function channelsForAccount(PDO $pdo, string $role, ?int $employeeId): array
     {
-        if (!Rbac::can($pdo, $role, 'leave_requests', 'view')) {
-            return [];
+        $channels = [];
+
+        if (Rbac::can($pdo, $role, 'leave_requests', 'view')) {
+            switch (Rbac::scope($pdo, $role, 'leave_requests')) {
+                case 'all':
+                    $channels[] = 'hr';
+                    break;
+                case 'team':
+                    foreach (array_slice(Rbac::teamEmployeeIds($pdo, $employeeId), 0, self::MAX_TEAM_CHANNELS) as $id) {
+                        $channels[] = 'employee:' . $id;
+                    }
+                    break;
+                case 'own':
+                    if ($employeeId) {
+                        $channels[] = 'employee:' . $employeeId;
+                    }
+                    break;
+            }
         }
-        switch (Rbac::scope($pdo, $role, 'leave_requests')) {
-            case 'all':
-                return ['hr'];
-            case 'team':
-                $channels = [];
-                foreach (array_slice(Rbac::teamEmployeeIds($pdo, $employeeId), 0, self::MAX_TEAM_CHANNELS) as $id) {
-                    $channels[] = 'employee:' . $id;
-                }
-                return $channels;
-            case 'own':
-                return $employeeId ? ['employee:' . $employeeId] : [];
-            default:
-                return [];
+
+        // The admin dashboard: same permission rule as admin/dashboard.php
+        // (user_management, view, scope "all"), limited to the admin role so
+        // HR, manager and employee connections stay exactly as they were.
+        // These events only say "something changed"; the page then re-reads
+        // data through its own permission-checked endpoint.
+        if (strtolower(trim($role)) === 'admin'
+            && Rbac::can($pdo, $role, 'user_management', 'view')
+            && Rbac::scope($pdo, $role, 'user_management') === 'all') {
+            $channels[] = 'admin';
         }
+
+        return array_values(array_unique($channels));
     }
 
     /**
@@ -133,14 +161,16 @@ final class Realtime
         if (isset($account['channels']) && is_array($account['channels'])) {
             $channels = array_values(array_filter(
                 $account['channels'],
-                static fn ($c): bool => is_string($c) && preg_match('/^(hr|employee:\d{1,18})$/', $c) === 1
+                static fn ($c): bool => is_string($c) && preg_match('/^(hr|admin|employee:\d{1,18})$/', $c) === 1
             ));
         } else {
             // Fallback (no channel list given): same rule as channelsForSession().
             $channels = [];
             if ($role === 'employee' && !empty($employeeId)) {
                 $channels = ['employee:' . (int)$employeeId];
-            } elseif ($role === 'hr' || $role === 'admin') {
+            } elseif ($role === 'admin') {
+                $channels = ['hr', 'admin'];
+            } elseif ($role === 'hr') {
                 $channels = ['hr'];
             }
         }
@@ -215,8 +245,96 @@ final class Realtime
         $ok = is_string($response) && (json_decode($response, true)['ok'] ?? false) === true;
         if (!$ok) {
             error_log('Realtime::publish failed for ' . $type . ' (is the realtime server running?)');
+            self::tripBreaker();
         }
         return $ok;
+    }
+
+    /**
+     * Queue an event and send it AFTER the request has finished (on shutdown).
+     * Why: the database transaction has committed by then, so a browser that
+     * reacts to the event and reads fresh data never sees the old state.
+     * Identical event types are merged into one message per request.
+     */
+    public static function publishDeferred(array $channels, string $type, array $data = []): void
+    {
+        if (!self::enabled() || !$channels) {
+            return;
+        }
+
+        $key = $type . '|' . implode(',', $channels);
+        if (isset(self::$deferred[$key])) {
+            foreach ($data as $field => $value) {
+                $current = self::$deferred[$key]['data'][$field] ?? null;
+                if (is_array($value) && is_array($current)) {
+                    self::$deferred[$key]['data'][$field] = array_slice(
+                        array_values(array_unique(array_merge($current, $value))),
+                        0,
+                        self::MAX_MERGED_ITEMS
+                    );
+                } else {
+                    self::$deferred[$key]['data'][$field] = $value;
+                }
+            }
+            return;
+        }
+
+        self::$deferred[$key] = ['channels' => $channels, 'type' => $type, 'data' => $data];
+
+        if (!self::$shutdownRegistered) {
+            self::$shutdownRegistered = true;
+            register_shutdown_function([self::class, 'flushDeferred']);
+        }
+    }
+
+    /** Called automatically on shutdown; safe to call manually. */
+    public static function flushDeferred(): void
+    {
+        if (!self::$deferred) {
+            return;
+        }
+        $items = self::$deferred;
+        self::$deferred = [];
+
+        if (self::breakerOpen()) {
+            return; // the realtime server was down a moment ago; do not retry yet
+        }
+
+        // PHP-FPM: finish the response first so publishing never delays it.
+        if (function_exists('fastcgi_finish_request')) {
+            @fastcgi_finish_request();
+        }
+
+        foreach ($items as $item) {
+            self::publish($item['channels'], $item['type'], $item['data']);
+        }
+    }
+
+    /**
+     * Tell open admin dashboards that data changed so they refresh themselves.
+     * Carries no data. Never throws.
+     */
+    public static function dashboardChanged(string $reason = ''): void
+    {
+        self::publishDeferred(['admin'], 'dashboard.changed', $reason !== '' ? ['reasons' => [$reason]] : []);
+    }
+
+    // ---------------------------------------------------- circuit breaker
+    private static function breakerFile(): string
+    {
+        return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'hris_realtime_down.flag';
+    }
+
+    private static function breakerOpen(): bool
+    {
+        $file = self::breakerFile();
+        $mtime = is_file($file) ? @filemtime($file) : false;
+        return $mtime !== false && (time() - $mtime) < self::BREAKER_SECONDS;
+    }
+
+    private static function tripBreaker(): void
+    {
+        @touch(self::breakerFile());
     }
 
     private static function b64url(string $raw): string
