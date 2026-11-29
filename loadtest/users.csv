@@ -1,0 +1,29 @@
+# role = employee | hr | admin			
+# Tip: use 20-50 employee accounts	2+ hr accounts	1-2 admin accounts	otherwise
+# virtual users share one account and the test stops being realistic.			
+username,password,role	
+admin,admin123,admin	
+brandon.estrada,Welcome123!,admin	
+hr,hr123,hr	
+kaiser.navarro,Welcome123!,hr
+grace.aquino,Welcome123!,employee
+leo.manalo,Welcome123!,employee
+chloe.sarmiento,Welcome123!,employee
+gwen.francisco,Welcome123!,employee
+gerald.alcantara,Welcome123!,employee
+oscar.aguilar,Welcome123!,employee
+joshua.rosales,Welcome123!,employee
+vanessa.delrosario,Welcome123!,employee
+rhea.estrada,Welcome123!,employee
+xavier.estrada,Welcome123!,employee
+dennis.valdez,Welcome123!,employee
+joanna.velasco,Welcome123!,employee
+wendy.reyes,Welcome123!,employee
+bryan.villanueva,Welcome123!,employee
+ryan.guevarra,Welcome123!,employee
+grace.garcia,Welcome123!,employee
+andrea.cortez,Welcome123!,employee
+zia.galang,Welcome123!,employee
+patrick.sy,Welcome123!,employee
+allan.valdez,Welcome123!,employee
+camille.yap,Welcome123!,employee
