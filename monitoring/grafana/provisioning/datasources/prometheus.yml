@@ -8,7 +8,7 @@ deleteDatasources:
 
 datasources:
   - name: Prometheus
-    # Every panel in hris_dashboard.json references this exact uid.
+    # Every panel in the dashboards references this exact uid.
     # Without it Grafana generates a random uid and all panels show "No data".
     uid: prometheus
     type: prometheus
@@ -19,3 +19,13 @@ datasources:
     jsonData:
       timeInterval: '30s'
       httpMethod: POST
+
+  # Lets Grafana's Alerting page list what Alertmanager currently holds.
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: true
+    jsonData:
+      implementation: prometheus

@@ -1,0 +1,64 @@
+# ============================================================
+# Alertmanager configuration (TEMPLATE - rendered by Terraform)
+# ============================================================
+# Do not edit the rendered copy in terraform/.generated/ : it is overwritten
+# on every `terraform apply`. Edit THIS file, then re-apply.
+#
+# Prometheus decides WHEN something is wrong (rules/hris_alerts.yml).
+# Alertmanager decides WHO hears about it and HOW OFTEN:
+#   group_by        bundles related alerts into one message
+#   group_wait      waits a little so a burst becomes ONE email, not ten
+#   repeat_interval re-sends a still-firing alert at this interval
+#   inhibit_rules   mutes noisy symptom alerts when the root cause is known
+#
+# With no email / Discord configured (the default) alerts are still visible at
+#   http://localhost:9093   (Alertmanager)   and   http://localhost:9090/alerts
+# ============================================================
+global:
+  resolve_timeout: 5m
+%{ if email_to != "" }
+  smtp_smarthost: ${jsonencode("${smtp_host}:${smtp_port}")}
+  smtp_from: ${jsonencode(smtp_from)}
+  smtp_auth_username: ${jsonencode(smtp_username)}
+  smtp_auth_password: ${jsonencode(smtp_password)}
+  smtp_require_tls: true
+%{ endif }
+
+route:
+  receiver: default
+  group_by: ["alertname", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # The always-firing heartbeat goes nowhere on purpose.
+    - receiver: "null"
+      matchers:
+        - alertname = "Watchdog"
+    # Critical problems repeat every hour instead of every 4 hours.
+    - receiver: default
+      matchers:
+        - severity = "critical"
+      repeat_interval: 1h
+
+inhibit_rules:
+  # If the database or exporter is down, the data-driven alerts below are
+  # meaningless noise, so mute them until the root cause is fixed.
+  - source_matchers:
+      - alertname =~ "HRISDatabaseDown|HRISExporterDown"
+    target_matchers:
+      - alertname =~ "HRISScrapeErrors|LeaveRequestAging|OvertimeBacklog|BackupStale|BackupFailed|BackupStuck|CronLastRunFailed"
+
+receivers:
+  - name: "null"
+  - name: default
+%{ if email_to != "" }
+    email_configs:
+      - to: ${jsonencode(email_to)}
+        send_resolved: true
+%{ endif }
+%{ if discord_webhook_url != "" }
+    discord_configs:
+      - webhook_url: ${jsonencode(discord_webhook_url)}
+        send_resolved: true
+%{ endif }
