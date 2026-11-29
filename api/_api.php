@@ -117,7 +117,8 @@ function api_require_account(PDO $pdo, array $session): array
 {
     $st = $pdo->prepare("
         SELECT u.id AS user_id, u.username, u.role, u.status, u.employee_id,
-               e.id AS linked_employee_id, e.first_name, e.last_name, e.email
+               e.id AS linked_employee_id, e.first_name, e.last_name, e.email,
+               e.`rank` AS employee_rank, e.department_id
         FROM users AS u
         LEFT JOIN employees AS e ON e.id = u.employee_id
         WHERE u.id = :id
@@ -133,15 +134,22 @@ function api_require_account(PDO $pdo, array $session): array
         api_error(401, 'Your account role has changed. Please sign in again.');
     }
 
-    return [
-        'user_id'     => (int)$account['user_id'],
-        'username'    => $account['username'],
-        'role'        => $session['role'],
-        'status'      => $account['status'],
-        'employee_id' => $account['linked_employee_id'] !== null ? (int)$account['linked_employee_id'] : null,
-        'name'        => trim(($account['first_name'] ?? '') . ' ' . ($account['last_name'] ?? '')),
-        'email'       => $account['email'],
+    $result = [
+        'user_id'       => (int)$account['user_id'],
+        'username'      => $account['username'],
+        'role'          => $session['role'],
+        'status'        => $account['status'],
+        'employee_id'   => $account['linked_employee_id'] !== null ? (int)$account['linked_employee_id'] : null,
+        'name'          => trim(($account['first_name'] ?? '') . ' ' . ($account['last_name'] ?? '')),
+        'email'         => $account['email'],
+        'rank'          => Rbac::normalizeRank($account['employee_rank'] ?? 'employee'),
+        'department_id' => $account['department_id'] !== null ? (int)$account['department_id'] : null,
     ];
+
+    // Rank-aware permission checks for the rest of this request.
+    Rbac::bindAccount($result);
+
+    return $result;
 }
 
 /** Active account that is linked to an employee record. */
@@ -156,19 +164,33 @@ function api_require_employee(PDO $pdo, array $session): array
 }
 
 /**
- * Check the permission matrix (table role_permissions) for this account.
- * Stops with 403 when $ability is not granted on $module, or when the role's
- * scope is not one of $scopes. Returns the scope ('all' | 'team' | 'own') so the
- * caller can narrow the data it returns (a manager only sees their team).
+ * Check the permission matrix for this account (role + rank).
+ * Stops with 403 when $ability is not granted on $module, or when the
+ * effective scope is narrower than the narrowest scope listed in $scopes.
  *
- * @param string[]|null $scopes
+ * Returns the effective scope ('all' | 'department' | 'team' | 'own') so the
+ * caller can narrow the data it returns:
+ *
+ *   $ids = Rbac::visibleEmployeeIds($pdo, $account, $scope);   // null = everyone
+ *
+ * @param string[]|null $scopes  acceptable scopes; the narrowest one is the minimum
  */
 function api_require_permission(PDO $pdo, array $account, string $module, string $ability, ?array $scopes = null): string
 {
-    $scope = Rbac::scope($pdo, $account['role'], $module);
+    $rank  = ($account['role'] ?? '') === 'employee' ? ($account['rank'] ?? 'employee') : null;
+    $scope = Rbac::scope($pdo, $account['role'], $module, $rank, $ability);
 
-    if (!Rbac::can($pdo, $account['role'], $module, $ability)
-        || ($scopes !== null && !in_array($scope, $scopes, true))) {
+    $ok = $scope !== 'none';
+    if ($ok && $scopes !== null && $scopes) {
+        $min = 'all';
+        foreach ($scopes as $s) {
+            if (Rbac::scopeLevel($s) < Rbac::scopeLevel($min)) {
+                $min = $s;
+            }
+        }
+        $ok = Rbac::scopeAtLeast($scope, $min);
+    }
+    if (!$ok) {
         api_error(403, 'Insufficient permissions');
     }
     return $scope;

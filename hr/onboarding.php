@@ -4,6 +4,9 @@
 date_default_timezone_set('Asia/Manila');
 
 require_once __DIR__ . '/../authentication/guard.php';
+$account = require_access('employee_onboarding', 'view', 'all', ['admin', 'hr']);
+// every POST here updates onboarding data (toggle step, schedule, door check-in)
+rbac_gate_post('employee_onboarding', [], 'onb_action', 'edit', 'all');
 require_once __DIR__ . '/../config/database.php';
 
 try {

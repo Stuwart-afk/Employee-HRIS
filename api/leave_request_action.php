@@ -34,8 +34,8 @@ try {
     $request = $model->findById($id);
     // A manager reviewing someone outside their team gets the same answer as
     // for a request that does not exist.
-    if ($request !== null && $scope === 'team'
-        && !Rbac::isTeamMember($pdo, $account['employee_id'], (int)$request['employee_id'])) {
+    if ($request !== null && $scope !== 'all'
+        && !Rbac::canAccessEmployee($pdo, $account, $scope, (int)$request['employee_id'])) {
         $request = null;
     }
     if ($request === null) {

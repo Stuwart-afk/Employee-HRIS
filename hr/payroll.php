@@ -1,7 +1,16 @@
 <?php
 // hr/payroll.php
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('payslips', 'edit', 'all');
+$account = require_access('payroll', 'view', 'all', ['admin', 'hr']);
+// set_salary -> edit | create_period, generate_payslips -> create | finalize / status changes -> approve
+rbac_gate_post('payroll', [
+    'set_salary'            => 'edit',
+    'create_period'         => 'create',
+    'generate_payslips'     => 'create',
+    'finalize_all_payslips' => 'approve',
+    'update_payslip_status' => 'approve',
+    'update_period_status'  => 'approve',
+], 'form', 'edit', 'all');
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../classes/Payroll.php';
 require_once __DIR__ . '/../classes/AttendanceService.php';

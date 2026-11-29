@@ -6,8 +6,9 @@ require_once __DIR__ . '/../authentication/guard.php';
 
 $account = require_access(
     'user_management',
-    'edit',
-    'all'
+    'delete',
+    'all',
+    ['admin']
 );
 
 require_once __DIR__ . '/../config/database.php';

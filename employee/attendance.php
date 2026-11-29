@@ -54,7 +54,7 @@ function publishRealtimeEvent(array $channels, array $event): void {
 // Logged in, account still active, employee portal, allowed by the permission matrix
 require_once __DIR__ . '/../authentication/guard.php';
 // Clocking in/out (POST) is an edit of their own attendance; just looking is a view.
-require_access('attendance', ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' ? 'edit' : 'view', 'own', ['employee']);
+require_access('attendance', ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' ? 'submit' : 'view', 'own', ['employee']);
 
 // Use the employee ID saved during login, not the user ID.
 $employeeId = $_SESSION['employee_id'] ?? null;

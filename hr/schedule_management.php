@@ -11,11 +11,9 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     @session_start();
 }
 
-$role = strtolower(trim((string)($_SESSION['role'] ?? 'employee')));
-if (!in_array($role, ['hr', 'admin', 'manager'], true)) {
-    header('Location: /employee/dashboard.php');
-    exit;
-}
+$account = require_access('attendance', 'view', 'all', ['admin', 'hr']);
+$role = $account['role'];
+rbac_gate_post('attendance', ['save_schedule' => 'edit', 'duplicate_schedule' => 'edit', 'assign_schedule' => 'edit', 'delete_schedule' => 'delete'], 'sm_action', 'edit', 'all');
 
 try {
     $pdo->exec("SET time_zone = '+08:00'");

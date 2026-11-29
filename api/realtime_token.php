@@ -47,7 +47,7 @@ try {
     // outcome into this endpoint's {enabled,error} shape instead.
     $role = strtolower(trim((string)$session['role']));
     $st = $pdo->prepare("
-        SELECT u.id AS user_id, u.role, u.status, e.id AS employee_id
+        SELECT u.id AS user_id, u.role, u.status, e.id AS employee_id, e.`rank` AS employee_rank
         FROM users AS u
         LEFT JOIN employees AS e ON e.id = u.employee_id
         WHERE u.id = :id
@@ -62,6 +62,10 @@ try {
     if (strtolower(trim((string)$account['role'])) !== $role) {
         realtime_fail(401, 'Your account role has changed. Please sign in again.');
     }
+
+    // Rank-aware permission checks (team leader / manager) for the channel list.
+    require_once __DIR__ . '/../classes/Rbac.php';
+    Rbac::bindAccount(['rank' => $account['employee_rank'] ?? 'employee']);
 
     // Build the token from the VERIFIED role/employee_id, not the session, and
     // choose the channels from the permission matrix: HR/admin hear everything,

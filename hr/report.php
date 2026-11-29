@@ -1,7 +1,7 @@
 <?php
 // hr/report.php
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('employee_records', 'view', 'all');
+require_access('reports', 'view', 'all', ['admin', 'hr']);
 require_once __DIR__ . '/../config/database.php';
 
 // Compute all report figures (and handle ?live_report=1 or ?export=headcount_csv).

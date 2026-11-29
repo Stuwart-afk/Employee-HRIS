@@ -5,7 +5,7 @@
 require_once __DIR__ . '/../authentication/guard.php';
 require_once __DIR__ . '/../classes/AuditLogger.php';
 
-$account = require_access('user_management', 'edit', 'all');
+$account = require_access('user_management', 'create', 'all', ['admin']);
 
 // Account creation and role assignment are administrator-only.
 if (Rbac::normalizeRole($account['role']) !== 'admin') {
