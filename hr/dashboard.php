@@ -1,6 +1,6 @@
 <?php
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('dashboard', 'view', null, ['admin', 'hr']);
+require_access('dashboard', 'view', 'all', ['admin', 'hr']);
 $title = 'Dashboard';
 
 $employeeCount = $activeEmployeeCount = $presentTodayCount = $onLeaveCount = $pendingRequestCount = 0;
