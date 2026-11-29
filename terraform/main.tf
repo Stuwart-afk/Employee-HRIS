@@ -1,7 +1,30 @@
+# ============================================================
+# HRIS monitoring + realtime stack (Terraform)
+# ============================================================
+# Existing resources keep their original names so your terraform.tfstate still
+# matches them. What changed in this version:
+#
+#   REMOVED   local_file.prometheus_config   (the merge/generate step). The
+#             complete Prometheus config now lives in plain, readable files:
+#             monitoring/prometheus/prometheus.yml + monitoring/prometheus/rules/
+#   ADDED     alertmanager      -> routes alerts (email / Discord / UI)
+#             node_exporter     -> CPU, memory, disk, network of the Docker host
+#             cadvisor          -> per-container CPU / memory / restarts
+#             apache_exporter   -> request rate, busy workers, request time
+#
+# Data flow (who talks to whom):
+#   hris-app (Apache :8081) --> apache-exporter  --\
+#   hris-exporter (metrics.php) ------------------- \
+#   hris-realtime (/metrics) ------------------------>  PROMETHEUS --> GRAFANA
+#   node-exporter / cadvisor -----------------------/        |
+#                                                             +--> ALERTMANAGER --> email / Discord
+# ============================================================
+
 locals {
   project_dir    = abspath("${path.module}/..")
   realtime_dir   = "${local.project_dir}/realtime"
   monitoring_dir = "${local.project_dir}/monitoring"
+  prometheus_dir = "${local.monitoring_dir}/prometheus"
 
   # Detect changes to realtime source files so Terraform
   # knows when the WebSocket image needs rebuilding.
@@ -14,29 +37,15 @@ locals {
     ] : filesha1("${local.realtime_dir}/${f}")
   ]))
 
-  # Read the base Prometheus configuration and add the
-  # Terraform-managed realtime metrics scrape job.
-  prometheus_base = yamldecode(
-    file("${local.monitoring_dir}/prometheus.yml")
-  )
-
-  prometheus_config = merge(local.prometheus_base, {
-    scrape_configs = concat(
-      local.prometheus_base.scrape_configs,
-      [{
-        job_name        = "hris_realtime"
-        scrape_interval = "15s"
-        metrics_path    = "/metrics"
-
-        static_configs = [{
-          targets = ["hris-realtime:8090"]
-          labels = {
-            app = "hris"
-          }
-        }]
-      }]
-    )
-  })
+  # Detect changes to the Prometheus config or any alert rule so the
+  # container is recreated on `terraform apply` (you can also just hit
+  # POST /-/reload, see prometheus.yml).
+  prometheus_hash = sha1(join("", concat(
+    [filesha1("${local.prometheus_dir}/prometheus.yml")],
+    [for f in sort(tolist(fileset("${local.prometheus_dir}/rules", "*.yml"))) :
+      filesha1("${local.prometheus_dir}/rules/${f}")
+    ]
+  )))
 }
 
 # ----------------------------------------------------------
@@ -63,11 +72,23 @@ resource "local_sensitive_file" "realtime_config" {
 }
 
 # ----------------------------------------------------------
-# Generate the complete Prometheus configuration
+# Render the Alertmanager configuration from the template.
+# Contains the SMTP password / webhook URL, so it is a sensitive file
+# inside terraform/.generated/ (already git-ignored).
 # ----------------------------------------------------------
-resource "local_file" "prometheus_config" {
-  filename = "${path.module}/prometheus.generated.yml"
-  content  = yamlencode(local.prometheus_config)
+resource "local_sensitive_file" "alertmanager_config" {
+  filename        = "${path.module}/.generated/alertmanager/alertmanager.yml"
+  file_permission = "0644" # the container user must be able to read it
+
+  content = templatefile("${local.monitoring_dir}/alertmanager/alertmanager.yml.tftpl", {
+    email_to            = var.alert_email_to
+    smtp_host           = var.smtp_host
+    smtp_port           = var.smtp_port
+    smtp_username       = var.smtp_username
+    smtp_password       = var.smtp_password
+    smtp_from           = var.smtp_from != "" ? var.smtp_from : var.smtp_username
+    discord_webhook_url = var.discord_webhook_url
+  })
 }
 
 # ----------------------------------------------------------
@@ -86,6 +107,10 @@ resource "docker_volume" "prometheus_data" {
 
 resource "docker_volume" "grafana_data" {
   name = "hris_grafana_data"
+}
+
+resource "docker_volume" "alertmanager_data" {
+  name = "hris_alertmanager_data"
 }
 
 # ----------------------------------------------------------
@@ -133,6 +158,166 @@ resource "docker_container" "realtime" {
   ]
 }
 
+# ==========================================================
+# NEW: exporters (they only *expose* numbers; Prometheus pulls them)
+# ==========================================================
+
+# ----------------------------------------------------------
+# node_exporter: host CPU / memory / disk / network.
+# NOTE: on Docker Desktop (Windows/macOS) this measures the Linux VM that
+# Docker runs in, which is what your containers actually live on.
+# ----------------------------------------------------------
+resource "docker_image" "node_exporter" {
+  name         = "prom/node-exporter:v1.9.1"
+  keep_locally = true
+}
+
+resource "docker_container" "node_exporter" {
+  name    = "terraform-hris-node-exporter"
+  image   = docker_image.node_exporter.image_id
+  restart = "unless-stopped"
+
+  command = [
+    "--path.rootfs=/host",
+    "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($|/)",
+  ]
+
+  volumes {
+    host_path      = "/"
+    container_path = "/host"
+    read_only      = true
+  }
+
+  networks_advanced {
+    name    = docker_network.hris.name
+    aliases = ["node-exporter"]
+  }
+}
+
+# ----------------------------------------------------------
+# cAdvisor: per-container CPU / memory / network / restarts.
+# It needs read access to Docker internals, hence the mounts + privileged.
+# Best-effort on Docker Desktop: if the `name` label is missing in Grafana,
+# see MONITORING-GUIDE.md > Troubleshooting.
+# ----------------------------------------------------------
+resource "docker_image" "cadvisor" {
+  name         = "gcr.io/cadvisor/cadvisor:v0.52.1"
+  keep_locally = true
+}
+
+resource "docker_container" "cadvisor" {
+  name       = "terraform-hris-cadvisor"
+  image      = docker_image.cadvisor.image_id
+  restart    = "unless-stopped"
+  privileged = true
+
+  command = [
+    "--housekeeping_interval=15s",
+    "--docker_only=true",
+  ]
+
+  volumes {
+    host_path      = "/"
+    container_path = "/rootfs"
+    read_only      = true
+  }
+  volumes {
+    host_path      = "/var/run"
+    container_path = "/var/run"
+    read_only      = true
+  }
+  volumes {
+    host_path      = "/sys"
+    container_path = "/sys"
+    read_only      = true
+  }
+  volumes {
+    host_path      = "/var/lib/docker"
+    container_path = "/var/lib/docker"
+    read_only      = true
+  }
+
+  networks_advanced {
+    name    = docker_network.hris.name
+    aliases = ["cadvisor"]
+  }
+}
+
+# ----------------------------------------------------------
+# apache_exporter: turns Apache's mod_status page into metrics.
+# The status page is served on port 8081 INSIDE hris-app only (see
+# monitoring/apache-vhost.conf); it is never published to your host.
+# ----------------------------------------------------------
+resource "docker_image" "apache_exporter" {
+  name         = "lusotycoon/apache-exporter:v1.1.1"
+  keep_locally = true
+}
+
+resource "docker_container" "apache_exporter" {
+  name    = "terraform-hris-apache-exporter"
+  image   = docker_image.apache_exporter.image_id
+  restart = "unless-stopped"
+
+  command = [
+    "--scrape_uri=http://hris-app:8081/server-status?auto",
+  ]
+
+  networks_advanced {
+    name    = docker_network.hris.name
+    aliases = ["apache-exporter"]
+  }
+}
+
+# ==========================================================
+# Alertmanager
+# ==========================================================
+resource "docker_image" "alertmanager" {
+  name         = "prom/alertmanager:v0.28.1"
+  keep_locally = true
+}
+
+resource "docker_container" "alertmanager" {
+  name    = "terraform-hris-alertmanager"
+  image   = docker_image.alertmanager.image_id
+  restart = "unless-stopped"
+
+  command = [
+    "--config.file=/etc/alertmanager/alertmanager.yml",
+    "--storage.path=/alertmanager",
+  ]
+
+  volumes {
+    host_path      = abspath("${path.module}/.generated/alertmanager")
+    container_path = "/etc/alertmanager"
+    read_only      = true
+  }
+
+  volumes {
+    volume_name    = docker_volume.alertmanager_data.name
+    container_path = "/alertmanager"
+  }
+
+  ports {
+    internal = 9093
+    external = var.alertmanager_port
+    ip       = "127.0.0.1"
+  }
+
+  networks_advanced {
+    name    = docker_network.hris.name
+    aliases = ["alertmanager"]
+  }
+
+  labels {
+    label = "hris.alertmanager-config-sha1"
+    value = local_sensitive_file.alertmanager_config.content_sha1
+  }
+
+  depends_on = [
+    local_sensitive_file.alertmanager_config
+  ]
+}
+
 # ----------------------------------------------------------
 # Prometheus image
 # ----------------------------------------------------------
@@ -153,12 +338,15 @@ resource "docker_container" "prometheus" {
     "--config.file=/etc/prometheus/prometheus.yml",
     "--storage.tsdb.path=/prometheus",
     "--storage.tsdb.retention.time=30d",
-    "--web.enable-lifecycle",
+    "--storage.tsdb.retention.size=5GB", # whichever limit is hit first wins
+    "--web.enable-lifecycle",            # allows POST /-/reload
   ]
 
+  # The whole directory (config + rules/) is mounted, so editing a rule file
+  # and calling /-/reload is enough: no container restart needed.
   volumes {
-    host_path      = abspath(local_file.prometheus_config.filename)
-    container_path = "/etc/prometheus/prometheus.yml"
+    host_path      = abspath(local.prometheus_dir)
+    container_path = "/etc/prometheus"
     read_only      = true
   }
 
@@ -180,11 +368,12 @@ resource "docker_container" "prometheus" {
 
   labels {
     label = "hris.prometheus-config-sha1"
-    value = sha1(local_file.prometheus_config.content)
+    value = local.prometheus_hash
   }
 
   depends_on = [
-    docker_container.realtime
+    docker_container.realtime,
+    docker_container.alertmanager,
   ]
 }
 
@@ -210,6 +399,9 @@ resource "docker_container" "grafana" {
     "GF_USERS_ALLOW_SIGN_UP=false",
     "GF_SERVER_DOMAIN=localhost",
     "GF_ANALYTICS_REPORTING_ENABLED=false",
+    "GF_SECURITY_DISABLE_GRAVATAR=true",
+    # Open Grafana straight on the "Operations Overview" dashboard.
+    "GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/hris_ops_overview.json",
   ]
 
   volumes {
