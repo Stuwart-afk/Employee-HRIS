@@ -114,7 +114,7 @@ $pageTitles = [
 
     'users' => 'User Management',
     'create_user' => 'Create User',
-    'permissions' => 'System Settings',
+    'permissions' => 'Roles & Permissions',
     'audit_logs' => 'Audit Trail',
     'backup_management' => 'Backup Management',
 
@@ -360,7 +360,7 @@ $navSections = [
             ],
             [
                 'href'    => '/admin/permissions.php',
-                'label'   => 'System Settings',
+                'label'   => 'Roles & Permissions',
                 'icon'    => 'bi-shield-lock',
                 'active'  => $navOn(['permissions'], 'admin'),
                 'visible' => $isHrSide && $navModuleEnabled('system_settings'),
