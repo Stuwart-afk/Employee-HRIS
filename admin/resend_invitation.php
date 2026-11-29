@@ -8,7 +8,8 @@ require_once __DIR__ . '/../classes/AuditLogger.php';
 $account = require_access(
     'user_management',
     'edit',
-    'all'
+    'all',
+    ['admin']
 );
 
 if (Rbac::normalizeRole($account['role']) !== 'admin') {
