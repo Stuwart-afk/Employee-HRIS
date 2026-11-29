@@ -6,7 +6,7 @@ require_once __DIR__ . '/../classes/Avatar.php';
 
 // Logged in, account still active, employee portal, allowed to edit their own record
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('employee_records', 'edit', 'own', ['employee']);
+require_access('employee_records', 'submit', 'own', ['employee']);
 
 $employeeId = $_SESSION['employee_id'] ?? null;
 if (!$employeeId) {
