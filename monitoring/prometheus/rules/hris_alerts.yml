@@ -1,0 +1,278 @@
+# ============================================================
+# HRIS alert rules
+# ============================================================
+# Anatomy of a rule:
+#   alert:       name of the alert
+#   expr:        PromQL. The alert is "pending" while this returns any series.
+#   for:         how long expr must stay true before the alert FIRES. This is
+#                what stops one slow scrape from waking you up at 3 am.
+#   labels:      severity decides routing (critical repeats hourly, others 4-hourly)
+#   annotations: human text; {{ $value }} and {{ $labels.x }} are filled in
+#
+# See live state at http://localhost:9090/alerts
+# Validate before applying:
+#   docker run --rm -v "${PWD}:/p" --entrypoint promtool prom/prometheus:v3.15.0 check rules /p/rules/hris_alerts.yml
+# ============================================================
+groups:
+
+  # ---------------------------------------------------------
+  - name: hris-pipeline
+    rules:
+      # "Dead man's switch": ALWAYS firing. If you ever stop seeing it at
+      # http://localhost:9090/alerts, the alerting itself is broken.
+      # Alertmanager routes it to a null receiver so it never emails you.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Alerting pipeline heartbeat (always firing, by design)"
+
+  # ---------------------------------------------------------
+  - name: hris-availability
+    rules:
+      - alert: HRISExporterDown
+        expr: up{job="hris_exporter"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "HRIS metrics exporter is unreachable"
+          description: "Prometheus cannot scrape hris-exporter:9091 for 2 minutes. App metrics and many alerts are blind until it is back. Try: docker logs hris_exporter"
+
+      - alert: HRISDatabaseDown
+        expr: hris_db_up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "HRIS cannot connect to MySQL"
+          description: "hris_db_up has been 0 for 1 minute. Users cannot log in. Try: docker logs hris_mysql"
+
+      - alert: HRISRealtimeDown
+        expr: up{job="hris_realtime"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Realtime WebSocket server is down"
+          description: "Live leave notifications are not being delivered. Try: docker logs terraform-hris-realtime"
+
+      - alert: ApacheDown
+        expr: apache_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Apache (hris-app) is not answering mod_status"
+          description: "apache-exporter cannot read http://hris-app:8081/server-status. The web app may be down, or hris-app was not rebuilt after the vhost change (docker compose up -d --build)."
+
+      - alert: MonitoringTargetDown
+        expr: up{job=~"node|cadvisor|alertmanager|apache|prometheus"} == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Monitoring component {{ $labels.job }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} (job {{ $labels.job }}). Dashboards for that area will be empty."
+
+      - alert: HRISScrapeErrors
+        expr: hris_scrape_errors > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "metrics.php reports {{ $value }} error(s) per scrape"
+          description: "Query hris_collector_success == 0 to see which collector fails. Details: docker logs hris_exporter"
+
+  # ---------------------------------------------------------
+  - name: hris-database
+    rules:
+      - alert: MySQLConnectionsNearLimit
+        expr: hris_mysql_threads_connected / hris_mysql_max_connections > 0.80
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "MySQL is using {{ $value | humanizePercentage }} of its connections"
+          description: "New logins will start failing at 100%. Look for a connection leak or a traffic spike."
+
+      - alert: MySQLSlowQueries
+        expr: increase(hris_mysql_slow_queries_total[10m]) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanize }} slow queries in 10 minutes"
+          description: "Queries are exceeding long_query_time. Look for a missing index or a heavy report page."
+
+      - alert: MySQLAbortedConnections
+        expr: increase(hris_mysql_aborted_connects_total[15m]) > 20
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanize }} failed MySQL connection attempts in 15 minutes"
+          description: "Wrong DB password, network trouble, or something probing the database port."
+
+      - alert: DatabaseSlowResponse
+        expr: hris_db_query_duration_seconds > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "A trivial SELECT 1 takes {{ $value | humanizeDuration }}"
+          description: "The database is responding slowly even to trivial queries."
+
+  # ---------------------------------------------------------
+  - name: hris-infrastructure
+    rules:
+      - alert: HostHighCPU
+        expr: 100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "CPU at {{ $value | humanize }}% for 10 minutes"
+          description: "Sustained CPU pressure on the Docker host."
+
+      - alert: HostLowMemory
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of memory is available"
+          description: "The host is close to swapping or OOM-killing containers."
+
+      - alert: HostLowDisk
+        expr: |
+          node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"}
+            / node_filesystem_size_bytes{fstype=~"ext4|xfs|btrfs"} < 0.15
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} has {{ $value | humanizePercentage }} free"
+          description: "MySQL, backups and Prometheus data all live on this disk."
+
+      - alert: ContainerRestarted
+        expr: changes(container_start_time_seconds{name=~"hris.*|terraform-hris.*"}[15m]) > 0
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "Container {{ $labels.name }} restarted"
+          description: "It started again within the last 15 minutes. Crash loop? Try: docker logs {{ $labels.name }}"
+
+      - alert: ContainerHighMemory
+        expr: |
+          container_memory_working_set_bytes{name=~"hris.*|terraform-hris.*"}
+            / (container_spec_memory_limit_bytes{name=~"hris.*|terraform-hris.*"} > 0) > 0.90
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.name }} is at {{ $value | humanizePercentage }} of its memory limit"
+
+  # ---------------------------------------------------------
+  - name: hris-application
+    rules:
+      - alert: ApacheWorkersSaturated
+        expr: sum(apache_workers{state="busy"}) / sum(apache_workers) > 0.85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of Apache workers are busy"
+          description: "Requests will start queueing. This is what the k6 load test (loadtest.js) pushes toward."
+
+      - alert: RealtimeAuthFailures
+        expr: increase(hris_realtime_auth_failures_total[10m]) > 20
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanize }} rejected WebSocket logins in 10 minutes"
+          description: "Expired or forged realtime tokens. Could be a bug or someone probing the socket."
+
+      - alert: RealtimePublishRejected
+        expr: increase(hris_realtime_publish_rejected_total[10m]) > 0
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "The realtime server rejected {{ $value | humanize }} publish call(s)"
+          description: "PHP and the realtime server disagree on the shared secret (config/realtime.json), or something unsigned is calling /publish."
+
+  # ---------------------------------------------------------
+  - name: hris-security
+    rules:
+      - alert: LoginFailuresElevated
+        expr: hris_failed_logins_last_15m > 20
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} failed logins in the last 15 minutes"
+          description: "Review audit_logs where action = 'login.failed' (Admin > Audit Logs)."
+
+      - alert: LoginBruteForceSuspected
+        expr: hris_failed_logins_last_15m > 100
+        for: 0m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} failed logins in 15 minutes: possible brute-force attack"
+          description: "Check the attempted usernames and source IPs in Admin > Audit Logs."
+
+  # ---------------------------------------------------------
+  - name: hris-business
+    rules:
+      - alert: LeaveRequestAging
+        expr: hris_leave_oldest_pending_age_seconds > 10 * 86400
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "A leave request has waited {{ $value | humanizeDuration }} for a decision"
+          description: "The scheduler auto-rejects Pending leave at CRON_REJECT_DAYS (default 14). HR should decide before then."
+
+      - alert: OvertimeBacklog
+        expr: hris_overtime_pending_over_3d > 10
+        for: 0m
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $value }} overtime requests have been Pending for more than 3 days"
+
+  # ---------------------------------------------------------
+  - name: hris-jobs-and-backups
+    rules:
+      - alert: CronSchedulerStale
+        expr: (time() - hris_cron_last_heartbeat_timestamp_seconds) > (2 * hris_cron_interval_seconds + 300)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The cron scheduler has not reported for {{ $value | humanizeDuration }}"
+          description: "Pending-leave reminders and auto-reject are not running. Try: docker logs hris_cron"
+
+      - alert: CronSchedulerNoHeartbeat
+        expr: hris_cron_heartbeat_present == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "No scheduler heartbeat file found"
+          description: "hris-cron has not written /cron_state/heartbeat. Was the compose file updated and the stack recreated?"
+
+      - alert: CronLastRunFailed
+        expr: hris_cron_last_exit_code != 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The last scheduled job run exited with code {{ $value }}"
+          description: "See errors with: docker logs hris_cron"
+
+      - alert: BackupStale
+        expr: |
+          (time() - hris_backup_last_success_timestamp_seconds > 90000)
+            and on() (hris_backup_schedule_enabled == 1)
+        for: 30m
+        labels: { severity: critical }
+        annotations:
+          summary: "No successful backup for over 25 hours"
+          description: "Automatic backups are enabled but the last success is more than 25 hours old. Try: docker logs hris_backup"
+
+      - alert: BackupFailed
+        expr: hris_backup_failed_24h > 0
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} backup operation(s) failed in the last 24 hours"
+          description: "Open Admin > Backup Management for the error message."
+
+      - alert: BackupStuck
+        expr: hris_backup_running_stuck > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "A backup has been 'running' for more than 2 hours"
+          description: "It is probably hung. Check docker logs hris_backup."

@@ -33,7 +33,9 @@ if (PHP_SAPI !== 'cli') {
 
 date_default_timezone_set('Asia/Manila');
 
-const HEARTBEAT_FILE = '/tmp/hris_cron_heartbeat';
+// Docker sets HRIS_CRON_HEARTBEAT=/cron_state/heartbeat (a volume shared with
+// the metrics exporter). Outside Docker the old /tmp path still works.
+define('HEARTBEAT_FILE', getenv('HRIS_CRON_HEARTBEAT') ?: '/tmp/hris_cron_heartbeat');
 
 $log = static function (string $message): void {
     fwrite(STDOUT, '[' . date('Y-m-d H:i:s') . '] scheduler: ' . $message . "\n");
@@ -74,19 +76,36 @@ $log(sprintf(
     $rejectDays
 ));
 
-$run  = 0;
-$next = time();
+/**
+ * Write the heartbeat. The file's modification time is what the container
+ * healthcheck checks; the JSON body is what Prometheus reads (monitoring/metrics.php)
+ * to expose the last exit code, the run number and the configured interval.
+ */
+$beat = static function (int $run, int $exitCode) use ($interval): void {
+    $payload = json_encode([
+        'run'              => $run,
+        'exit_code'        => $exitCode,
+        'interval_seconds' => $interval,
+        'written_at'       => time(),
+    ]);
+    @file_put_contents(HEARTBEAT_FILE, (string)$payload, LOCK_EX);
+};
+
+$run      = 0;
+$lastExit = 0;
+$next     = time();
 
 while (true) {
     $run++;
-    @touch(HEARTBEAT_FILE);
+    $beat($run, $lastExit);
     $log("run #{$run} starting");
 
     $exitCode = 0;
     passthru($command, $exitCode);
 
     $log("run #{$run} finished (exit code {$exitCode}" . ($exitCode === 0 ? '' : ', see errors above') . ')');
-    @touch(HEARTBEAT_FILE);
+    $lastExit = $exitCode;
+    $beat($run, $lastExit);
 
     if ($once) {
         exit($exitCode);

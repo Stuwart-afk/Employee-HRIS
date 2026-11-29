@@ -1,0 +1,80 @@
+# ============================================================
+# Prometheus configuration for HRIS
+# ============================================================
+# Mounted (read-only) into the Prometheus container as /etc/prometheus.
+# Managed by terraform/main.tf. To apply a change WITHOUT restarting:
+#     Invoke-WebRequest -Method Post http://localhost:9090/-/reload     (PowerShell)
+#     curl -X POST http://localhost:9090/-/reload                        (bash)
+# (the lifecycle API is enabled in main.tf with --web.enable-lifecycle)
+#
+# Vocabulary:
+#   scrape = Prometheus fetching /metrics from a target over HTTP
+#   job    = a named group of targets (the "job" label on every series)
+#   rule   = a saved PromQL expression that fires an alert (see rules/)
+# ============================================================
+global:
+  scrape_interval: 15s       # how often to fetch metrics
+  evaluation_interval: 15s   # how often to re-check alert rules
+  external_labels:
+    app: hris
+    environment: local
+
+# Alert rules live in ./rules/*.yml
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+# When a rule fires, Prometheus hands the alert to Alertmanager, which
+# groups, de-duplicates and sends it (email / Discord / ...).
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # Prometheus monitoring itself
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Application metrics from monitoring/metrics.php (employees, leave, payroll,
+  # security, backups, cron, MySQL health ...). 30 s is plenty: these numbers
+  # come from SQL queries, so scraping faster only adds load on MySQL.
+  - job_name: hris_exporter
+    metrics_path: /monitoring/metrics.php
+    scrape_interval: 30s
+    scrape_timeout: 15s
+    static_configs:
+      - targets: ["hris-exporter:9091"]
+        labels:
+          app: hris
+
+  # WebSocket server (realtime/server.js)
+  - job_name: hris_realtime
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["hris-realtime:8090"]
+        labels:
+          app: hris
+
+  # Apache request statistics (apache-exporter -> mod_status on hris-app:8081)
+  - job_name: apache
+    static_configs:
+      - targets: ["apache-exporter:9117"]
+        labels:
+          app: hris
+
+  # The machine / Docker VM itself: CPU, memory, disk, network
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # Per-container CPU / memory / network / restarts
+  - job_name: cadvisor
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  # Alertmanager's own health
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

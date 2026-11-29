@@ -4,8 +4,13 @@ output "grafana_url" {
 }
 
 output "prometheus_url" {
-  description = "Prometheus web interface"
+  description = "Prometheus web interface (Status > Targets, Alerts, Graph)"
   value       = "http://localhost:${var.prometheus_port}"
+}
+
+output "alertmanager_url" {
+  description = "Alertmanager web interface"
+  value       = "http://localhost:${var.alertmanager_port}"
 }
 
 output "realtime_url" {
@@ -16,4 +21,15 @@ output "realtime_url" {
 output "docker_network" {
   description = "Shared Docker network"
   value       = docker_network.hris.name
+}
+
+output "alert_delivery" {
+  description = "Where alerts are sent"
+  value = join(", ", compact([
+    "Alertmanager UI",
+    var.alert_email_to != "" ? "email -> ${var.alert_email_to}" : "",
+    var.discord_webhook_url != "" ? "Discord webhook" : "",
+  ]))
+  sensitive = true
+
 }
