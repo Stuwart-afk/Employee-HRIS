@@ -1,7 +1,6 @@
 <?php
-if(session_status() === PHP_SESSION_NONE){
-    session_start();
-}
+require_once __DIR__ . '/../authentication/guard.php';
+$account = require_access('leave_requests', 'view', 'own', ['employee']);
 Require_once __DIR__ . '/../classes/LeaveBalance.php';
 Require_once __DIR__ . '/../classes/Employee.php';
 
