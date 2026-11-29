@@ -10,11 +10,9 @@ if (session_status() !== PHP_SESSION_ACTIVE) {
     @session_start();
 }
 
-$role = strtolower(trim((string)($_SESSION['role'] ?? 'employee')));
-if (!in_array($role, ['hr', 'admin', 'manager'], true)) {
-    header('Location: /employee/dashboard.php');
-    exit;
-}
+$account = require_access('payroll', 'view', 'all', ['admin', 'hr']);
+$role = $account['role'];
+rbac_gate_post('payroll', ['create_plan' => 'create', 'assign_benefit' => 'edit', 'toggle_benefit_status' => 'edit', 'compute_separation' => 'create', 'update_settlement_status' => 'approve'], 'form', 'edit', 'all');
 
 $reviewerName = trim((string)($_SESSION['full_name'] ?? $_SESSION['username'] ?? strtoupper($role)));
 
