@@ -1,73 +1,184 @@
-
 /* =========================================
-   EMPLOYEE SIDEBAR - MATCH ADMIN
+   EMPLOYEE SIDEBAR
+   Mirrors the HR / Admin shell
+   (templates/hrTemplates/header.php) so all three portals look the same.
+   Pinned on screens >= 1200px, slide-in drawer below that.
 ========================================= */
 
-.sidebar {
+/* ---------- Sidebar shell ---------- */
+
+.hris-app .sidebar {
     position: fixed !important;
     top: 0;
     left: 0;
     bottom: 0;
-    width: min(var(--sidebar-width), 85vw);
+    width: min(264px, 85vw);
     height: 100vh;
     height: 100dvh;
+    padding: 22px 14px 18px;
+    border-right: 1px solid var(--line);
+    border-bottom: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    scrollbar-width: none;
-    -ms-overflow-style: none;
-    z-index: 1001 !important;
-    transition: transform 0.28s cubic-bezier(.4,0,.2,1);
-}
-
-.sidebar::-webkit-scrollbar {
-    display: none;
-    width: 0;
-}
-
-.sidebar.hidden {
+    z-index: 300;
     transform: translateX(-100%);
+    transition: transform .28s cubic-bezier(.4, 0, .2, 1);
 }
 
-.sidebar:not(.hidden) {
+.hris-app .sidebar:not(.hidden) {
     transform: translateX(0);
+}
+
+.hris-app .sidebar.hidden {
+    transform: translateX(-100%);
 }
 
 .sidebar-backdrop {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    z-index: 1000 !important;
+    background: rgba(5, 8, 20, .62);
+    z-index: 299;
 }
 
 .sidebar-backdrop.active {
     display: block;
 }
 
-.main {
+.hris-app .logo-group {
+    margin: 0 6px 22px;
+}
+
+/* ---------- Menu sections and items ---------- */
+
+.hris-app .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    overflow: visible;
+    padding-bottom: 16px;
+}
+
+.nav-section {
+    display: grid;
+    gap: 3px;
+}
+
+.nav-section-label {
+    margin: 0 0 4px;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    opacity: .85;
+}
+
+.hris-app .nav-item {
+    padding: 10px 12px;
+    font-size: 13.5px;
+}
+
+.nav-icon {
+    flex: 0 0 22px;
+}
+
+.nav-icon i {
+    display: block;
+    line-height: 1;
+}
+
+.nav-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* Keyboard focus */
+.nav-item:focus-visible,
+.sidebar-toggle:focus-visible,
+.logo-group:focus-visible,
+.logout-btn:focus-visible,
+.admin-profile:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 2px;
+}
+
+/* ---------- Sidebar footer ---------- */
+
+.hris-app .sidebar-footer {
+    display: block;
+    position: sticky;
+    bottom: -18px;
+    margin-top: auto;
+    padding: 0 0 18px;
+    background: #090d1e;
+}
+
+.hris-app .sidebar-footer .footer-line {
+    margin: 0 0 12px;
+}
+
+.admin-info strong {
+    display: block;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* ---------- Main content ---------- */
+
+.hris-app .main {
     margin-left: 0 !important;
     width: 100% !important;
+    max-width: 100vw !important;
     min-width: 0;
+    overflow-x: hidden;
 }
 
-.topbar {
+.hris-app .content {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    margin: 0;
+    overflow-x: hidden;
+}
+
+.hris-app .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
     width: 100%;
     min-width: 0;
-    flex-wrap: wrap;
-    gap: 10px;
+    gap: 12px;
 }
 
-.topbar-title,
+.topbar-title {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 6px;
+}
+
 .topbar-actions {
     min-width: 0;
 }
 
-.content {
-    min-width: 0;
-    width: 100%;
+.title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
 }
 
-/* HAMBURGER */
+.title-row strong {
+    font-size: 18px;
+    color: #fff;
+    overflow-wrap: anywhere;
+}
+
+/* ---------- Hamburger ---------- */
 
 .sidebar-toggle {
     display: inline-flex;
@@ -77,12 +188,13 @@
     gap: 5px;
     width: 36px;
     height: 36px;
+    flex-shrink: 0;
     padding: 7px 6px;
-    background: rgba(255,255,255,.06);
-    border: 1px solid rgba(255,255,255,.12);
+    margin-right: 0;
+    background: rgba(255, 255, 255, .06);
+    border: 1px solid rgba(255, 255, 255, .12);
     border-radius: 8px;
     cursor: pointer;
-    flex-shrink: 0;
 }
 
 .sidebar-toggle .hb-line {
@@ -93,58 +205,84 @@
     background: #e2e0ea;
 }
 
-.title-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+.sidebar-toggle:hover {
+    background: rgba(139, 92, 246, .2);
+    border-color: rgba(139, 92, 246, .4);
 }
 
-.title-row .sidebar-toggle {
-    margin-right: 0;
+/* ---------- Wide screens: sidebar stays pinned ---------- */
+
+@media (min-width: 1200px) {
+
+    .hris-app .sidebar,
+    .hris-app .sidebar.hidden {
+        transform: none;
+    }
+
+    .hris-app .main {
+        margin-left: 264px !important;
+        width: calc(100% - 264px) !important;
+        max-width: none !important;
+    }
+
+    .hris-app .sidebar-toggle {
+        display: none;
+    }
+
+    .sidebar-backdrop,
+    .sidebar-backdrop.active {
+        display: none;
+    }
 }
 
-/* HIDE SCROLLBARS WITHOUT DISABLING SCROLLING */
+/* ---------- Drawer open: stop the page behind it from scrolling ---------- */
+
+@media (max-width: 1199px) {
+    body.sidebar-open {
+        overflow: hidden;
+    }
+}
+
+/* ---------- Scrollbars ---------- */
 
 html,
 body {
+    max-width: 100%;
+    overflow-x: hidden;
     scrollbar-width: none;
     -ms-overflow-style: none;
-    overflow-x: hidden;
 }
 
 html::-webkit-scrollbar,
-body::-webkit-scrollbar {
+body::-webkit-scrollbar,
+.sidebar::-webkit-scrollbar,
+.content::-webkit-scrollbar {
     display: none;
+    width: 0;
+    height: 0;
 }
 
-/* PREVENT BACKGROUND SCROLL WHEN SIDEBAR IS OPEN */
-
-body.sidebar-open {
-    overflow: hidden;
-}
+/* ---------- Mobile ---------- */
 
 @media (max-width: 760px) {
-    .sidebar {
-        width: min(264px, 85vw);
-        height: 100vh;
-        height: 100dvh;
-        padding: 20px 14px;
-    }
-
-    .nav-list {
-        display: grid;
-        overflow: visible;
-    }
-
-    .sidebar-footer {
-        display: block;
-    }
-
-    .topbar {
+    .hris-app .topbar {
         padding: 12px 16px;
+        min-height: 68px;
+        height: auto;
+        flex-wrap: wrap;
     }
 
-    .topbar-actions {
+    .hris-app .topbar-actions {
         display: none;
+    }
+
+    .hris-app .content {
+        padding: 22px 16px 32px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hris-app .sidebar {
+        transition: none;
     }
 }
