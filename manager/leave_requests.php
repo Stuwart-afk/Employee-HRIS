@@ -1,14 +1,15 @@
 <?php
 // manager/leave_requests.php: approve or reject the team's leave requests.
 require_once __DIR__ . '/../authentication/guard.php';
-$account = require_access('leave_requests', 'view', 'team', ['manager']);
+$account = require_access('leave_requests', 'view', 'team', ['employee']);
+rbac_gate_post('leave_requests', ['approve' => 'approve', 'reject' => 'approve'], 'action', 'approve', 'team');
 $pdo = guard_pdo();
 require_once __DIR__ . '/../config/helpers.php'; // h()
 require_once __DIR__ . '/../classes/LeaveRequest.php';
 require_once __DIR__ . '/../classes/LeaveBalance.php'; // approve() deducts from the balance
 
-$canApprove = Rbac::can($pdo, $account['role'], 'leave_requests', 'approve');
-$teamIds    = Rbac::teamEmployeeIds($pdo, $account['employee_id']);
+$canApprove = rbac_can('leave_requests', 'approve', 'team');
+$teamIds    = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
 $model      = new LeaveRequest($pdo);
 $message    = '';
 $error      = '';
@@ -31,7 +32,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     } elseif ($req['status'] !== 'Pending') {
         $error = "Request #{$id} is already {$req['status']}.";
     } else {
-        $actor = ['id' => $account['user_id'], 'role' => 'manager'];
+        $actor = ['id' => $account['user_id'], 'role' => $account['rank']];
         try {
             if ($action === 'approve') {
                 $model->approve($id, $account['user_id'], $actor);
