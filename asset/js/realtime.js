@@ -146,6 +146,14 @@
   }
 
   function onEvent(ev) {
+    // Only leave events produce a toast. Other types (audit.*, dashboard.*)
+    // are for pages that listen to "hris:realtime" themselves, such as the
+    // admin dashboard, so they must not show a "Leave update" toast.
+    if (!String(ev.type || '').startsWith('leave.')) {
+      window.dispatchEvent(new CustomEvent('hris:realtime', { detail: ev, cancelable: true }));
+      return;
+    }
+
     const [title, body] = describe(ev);
     const action = String(ev.action || '').toLowerCase();
     const domEvent = new CustomEvent('hris:realtime', { detail: ev, cancelable: true });

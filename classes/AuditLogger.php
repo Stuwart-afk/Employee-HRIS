@@ -140,8 +140,31 @@ final class AuditLogger
                 ':entity_id' => $entity_id,
                 ':details' => $json,
             ]);
+
+            self::notifyRealtime($action, $entity_type);
         } catch (Throwable $e) {
             error_log('[AuditLogger] Failed to write log: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Tell open admin dashboards that an audit event was written. Only the
+     * action name and entity type are sent (never details). The message is
+     * queued and sent after the request finishes, and failures are ignored.
+     */
+    private static function notifyRealtime(string $action, string $entityType): void
+    {
+        try {
+            require_once __DIR__ . '/Realtime.php';
+            if (!Realtime::enabled()) {
+                return;
+            }
+            Realtime::publishDeferred(['admin'], 'audit.created', [
+                'actions'  => [$action],
+                'entities' => [$entityType],
+            ]);
+        } catch (Throwable $e) {
+            // Logging must never fail because of realtime.
         }
     }
 
@@ -197,6 +220,8 @@ final class AuditLogger
                     JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
                 ),
             ]);
+
+            self::notifyRealtime($action, $entityType);
         } catch (Throwable $e) {
             error_log('[AuditLogger] Failed to write failed login log: ' . $e->getMessage());
         }
