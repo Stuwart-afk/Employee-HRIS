@@ -1,11 +1,11 @@
 <?php
 // manager/attendance.php: recent attendance of the manager's direct reports (read only).
 require_once __DIR__ . '/../authentication/guard.php';
-$account = require_access('attendance', 'view', 'team', ['manager']);
+$account = require_access('attendance', 'view', 'team', ['employee']);
 
 require_once __DIR__ . '/../config/helpers.php'; // h()
 
-$teamIds = Rbac::teamEmployeeIds($pdo, $account['employee_id']);
+$teamIds = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
 
 $daysOptions = [7, 14, 30];
 $days = (int)($_GET['days'] ?? 14);
@@ -23,6 +23,14 @@ $members = [];
 $rows = [];
 if ($teamIds) {
     $in = implode(',', array_fill(0, count($teamIds), '?'));
+    // named placeholders for the second query (it also binds :d and :e)
+    $idParams = [];
+    $nameList = [];
+    foreach (array_values($teamIds) as $k => $tid) {
+        $nameList[] = ':m' . $k;
+        $idParams['m' . $k] = (int)$tid;
+    }
+    $inNamed = implode(',', $nameList);
     $st = $pdo->prepare("SELECT id, employee_id, first_name, last_name FROM employees WHERE id IN ({$in}) ORDER BY last_name, first_name");
     $st->execute($teamIds);
     $members = $st->fetchAll(PDO::FETCH_ASSOC);
@@ -32,10 +40,10 @@ if ($teamIds) {
         SELECT a.id, e.employee_id AS emp_code, e.first_name, e.last_name, a.time_in, a.time_out, a.workhours
         FROM employees e
         JOIN attendance a ON (a.employee_id = e.id OR (a.employee_id IS NULL AND LOWER(a.email) = LOWER(e.email)))
-        WHERE e.manager_id = :m
+        WHERE e.id IN ({$inNamed})
           AND a.time_in >= (NOW() - INTERVAL :d DAY)
     ";
-    $params = ['m' => $account['employee_id'], 'd' => $days];
+    $params = ['d' => $days] + $idParams;
     if ($filterId > 0) {
         $sql .= ' AND e.id = :e';
         $params['e'] = $filterId;

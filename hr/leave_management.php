@@ -2,8 +2,10 @@
 // hr/leave_management.php
 
 require_once __DIR__ . '/../authentication/guard.php';
-// Only signed-in HR/admin accounts may manage leave types, balances and approvals
-require_access('leave_requests', 'edit', 'all');
+// HR/admin: view leave. Each form needs its own permission:
+//   type_create -> create, balance_alloc -> edit, request_action -> approve
+$account = require_access('leave_requests', 'view', 'all', ['admin', 'hr']);
+rbac_gate_post('leave_requests', ['type_create' => 'create', 'balance_alloc' => 'edit', 'request_action' => 'approve'], 'form', 'edit', 'all');
 
 require __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../config/helpers.php'; // h(), fullName()

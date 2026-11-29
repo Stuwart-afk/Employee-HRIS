@@ -1,12 +1,12 @@
 <?php
 // manager/dashboard.php: overview of the manager's own team.
 require_once __DIR__ . '/../authentication/guard.php';
-$account = require_access('dashboard', 'view', null, ['manager']);
+$account = require_access('dashboard', 'view', 'team', ['employee']);
 
 require_once __DIR__ . '/../config/helpers.php'; // h()
 require_once __DIR__ . '/../classes/LeaveRequest.php';
 
-$teamIds   = Rbac::teamEmployeeIds($pdo, $account['employee_id']);
+$teamIds   = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
 $teamSize  = count($teamIds);
 $pending   = 0;
 $onLeave   = 0;
@@ -32,9 +32,9 @@ if ($teamIds) {
         "SELECT COUNT(DISTINCT e.id)
          FROM employees e
          JOIN attendance a ON (a.employee_id = e.id OR (a.employee_id IS NULL AND LOWER(a.email) = LOWER(e.email)))
-         WHERE e.manager_id = ? AND DATE(a.time_in) = CURDATE()"
+         WHERE e.id IN ({$in}) AND DATE(a.time_in) = CURDATE()"
     );
-    $st->execute([$account['employee_id']]);
+    $st->execute($teamIds);
     $clockedIn = (int)$st->fetchColumn();
 
     $recent = array_slice((new LeaveRequest($pdo))->searchForEmployees($teamIds, 'Pending'), 0, 5);

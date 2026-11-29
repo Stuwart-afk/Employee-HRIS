@@ -4,6 +4,9 @@
 date_default_timezone_set('Asia/Manila');
 
 require_once __DIR__ . '/../authentication/guard.php';
+$account = require_access('attendance', 'view', 'own', ['employee']);
+// submitting or cancelling an overtime request is a "submit" on attendance
+rbac_gate_post('attendance', [], null, 'submit', 'own');
 require_once __DIR__ . '/../config/database.php';
 
 if (session_status() !== PHP_SESSION_ACTIVE) {

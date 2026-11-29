@@ -2,21 +2,11 @@
 
 require_once __DIR__ . '/../authentication/guard.php';
 
-$account = require_access(
-    null,
-    'view',
-    null,
-    ['employee']
-);
+// Needs at least "team" scope on employee records: team leaders see their
+// direct reports, managers see their department. Plain employees get 403.
+$account = require_access('employee_records', 'view', 'team', ['employee']);
 
 $rank = account_rank($account);
-
-if (!in_array($rank, ['team_leader', 'manager'], true)) {
-    guard_forbidden(
-        $account['role'],
-        'Only Team Leaders and Managers can access this page.'
-    );
-}
 
 require_once __DIR__ . '/../config/helpers.php';
 
@@ -25,7 +15,10 @@ $selfEmployeeId = $account['employee_id'] ?? null;
 
 $members = [];
 
-if ($departmentId !== null && $selfEmployeeId !== null) {
+$visibleIds = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
+
+if ($visibleIds) {
+    $inList = implode(',', array_fill(0, count($visibleIds), '?'));
     $statement = $pdo->prepare(
         'SELECT
             e.id,
@@ -44,15 +37,11 @@ if ($departmentId !== null && $selfEmployeeId !== null) {
             ON p.id = e.position_id
          LEFT JOIN departments d
             ON d.id = e.department_id
-         WHERE e.department_id = :department_id
-           AND e.id <> :self_employee_id
+         WHERE e.id IN (' . $inList . ')
          ORDER BY e.last_name ASC, e.first_name ASC'
     );
 
-    $statement->execute([
-        'department_id' => $departmentId,
-        'self_employee_id' => $selfEmployeeId,
-    ]);
+    $statement->execute($visibleIds);
 
     $members = $statement->fetchAll(PDO::FETCH_ASSOC);
 }

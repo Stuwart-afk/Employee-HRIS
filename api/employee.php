@@ -32,8 +32,8 @@ try {
 
     // A manager asking for someone outside their team gets the same answer as
     // for a record that does not exist, so ids cannot be probed.
-    if ($employee !== null && $scope === 'team'
-        && !Rbac::isTeamMember($pdo, $account['employee_id'], (int)$employee['id'])) {
+    if ($employee !== null && $scope !== 'all'
+        && !Rbac::canAccessEmployee($pdo, $account, $scope, (int)$employee['id'])) {
         $employee = null;
     }
 

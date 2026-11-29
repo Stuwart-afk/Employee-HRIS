@@ -3,21 +3,11 @@
 require_once __DIR__ . '/../authentication/guard.php';
 require_once __DIR__ . '/../classes/AuditLogger.php';
 
-$account = require_access(
-    null,
-    'view',
-    null,
-    ['employee']
-);
+$account = require_access('promotion_management', 'view', 'team', ['employee']);
+// recommending needs "submit"; the manager's approve / reject needs "approve"
+rbac_gate_post('promotion_management', ['submit_recommendation' => 'submit', 'manager_decision' => 'approve'], null, 'approve', 'team');
 
 $rank = account_rank($account);
-
-if (!in_array($rank, ['team_leader', 'manager'], true)) {
-    guard_forbidden(
-        $account['role'],
-        'Only Team Leaders and Managers can access promotions.'
-    );
-}
 
 require_once __DIR__ . '/../config/helpers.php';
 

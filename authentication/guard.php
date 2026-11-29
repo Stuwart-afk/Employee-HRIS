@@ -3,7 +3,7 @@
 /**
  * authentication/guard.php
  *
- * Page guard for the whole application.
+ * Page guard for the whole application  (RBAC v2).
  *
  * require_access() checks:
  * 1. Visitor is logged in.
@@ -12,7 +12,16 @@
  * 4. Linked employee account is still Active.
  * 5. Account role is allowed to access the page.
  * 6. Permission matrix grants the requested action.
- * 7. Requested data scope matches the effective scope.
+ * 7. The effective data scope is AT LEAST the scope the page needs
+ *    (all > department > team > own).
+ *
+ * It returns the verified account plus 'scope' (the effective scope), so a
+ * page can narrow its data:  Rbac::visibleEmployeeIds($pdo, $account, $account['scope']).
+ *
+ * Other helpers in this file:
+ *   rbac_gate_post()  one line that protects every POST handler on a page
+ *   rbac_can()        show / hide buttons in templates
+ *   rbac_require()    check one more permission inside a handler
  *
  * Save as UTF-8 without BOM.
  * Do not put spaces or HTML before this PHP opening tag.
@@ -104,10 +113,33 @@ function guard_logout(): never
  */
 function guard_forbidden(
     ?string $role,
-    string $message = 'You do not have permission to open this page.'
+    string $message = 'You do not have permission to open this page.',
+    ?array $need = null
 ): never {
     http_response_code(403);
+
+    // AJAX / fetch callers get JSON instead of a full HTML page.
+    $wantsJson = strtolower((string) ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest'
+        || stripos((string) ($_SERVER['HTTP_ACCEPT'] ?? ''), 'application/json') !== false
+        || (($_POST['ajax'] ?? '') === '1');
+    if ($wantsJson) {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['ok' => false, 'success' => false, 'error' => $message, 'message' => $message]);
+        exit;
+    }
+
     header('Content-Type: text/html; charset=utf-8');
+
+    // "You need: Payroll > Finalize" so the person knows what to ask for.
+    $needHtml = '';
+    if ($need !== null && !empty($need['module'])) {
+        $mod = Rbac::CATALOG[$need['module']]['label'] ?? $need['module'];
+        $act = Rbac::CATALOG[$need['module']]['actions'][$need['ability'] ?? 'view'][0] ?? ($need['ability'] ?? 'view');
+        $needHtml = '<p style="margin:0 0 24px;font-size:13px;color:#9a97a6">Permission needed: <strong style="color:#e8e6f0">'
+            . htmlspecialchars((string) $mod, ENT_QUOTES, 'UTF-8') . ' &rsaquo; '
+            . htmlspecialchars((string) $act, ENT_QUOTES, 'UTF-8')
+            . '</strong>. Ask an administrator if you think you should have it.</p>';
+    }
 
     $home = htmlspecialchars(
         role_home($role),
@@ -160,7 +192,7 @@ function guard_forbidden(
                 color:#c9c7d1;
                 line-height:1.5;
             ">' . $msg . '</p>
-
+            ' . $needHtml . '
             <a href="' . $home . '" style="
                 display:inline-block;
                 padding:10px 18px;
@@ -310,6 +342,12 @@ function require_access(
 
     $role = $account['role'];
 
+    // Keep the session in step with the database, and let Rbac::can() calls
+    // that pass no rank (older code, templates, APIs) use this account's rank.
+    $_SESSION['rank'] = $account['rank'];
+    Rbac::bindAccount($account);
+    $GLOBALS['__rbac_account'] = $account;
+
     // Make actor/request metadata available to database-level audit triggers.
     guard_bind_audit_context($pdo, (int)$account['user_id']);
 
@@ -341,9 +379,12 @@ function require_access(
     }
 
     // Check allowed portal roles.
+    // "manager" is a RANK, not a role. Older pages still list it, so it is
+    // read as "employee account" here; the scope check below keeps plain
+    // employees out.
     if ($roles !== null) {
         $allowedRoles = array_map(
-            [Rbac::class, 'normalizeRole'],
+            static fn($r) => Rbac::normalizeRole($r) === 'manager' ? 'employee' : Rbac::normalizeRole($r),
             $roles
         );
 
@@ -352,47 +393,138 @@ function require_access(
         }
     }
 
-    // Check module permissions.
+    $account['scope'] = 'none';
+
+    // Check module permission and data scope.
     if ($module !== null) {
+        $account['scope'] = guard_check_permission($pdo, $account, $module, $ability, $scope);
+    }
 
-        // Rank overrides apply to employee accounts.
-        $rank = $role === 'employee'
-            ? $account['rank']
-            : null;
+    $GLOBALS['__rbac_account'] = $account;
 
-        // Check whether the account can perform the requested action.
-        if (
-            !Rbac::can(
-                $pdo,
-                $role,
-                $module,
-                $ability,
-                $rank
-            )
-        ) {
-            guard_forbidden($role);
+    return $account;
+}
+
+/**
+ * The permission decision, shared by require_access(), rbac_gate_post()
+ * and rbac_require(). Stops with 403 when denied; returns the effective scope.
+ *
+ * @param string|null $minScope  smallest scope the caller accepts (all > department > team > own)
+ */
+function guard_check_permission(
+    PDO $pdo,
+    array $account,
+    string $module,
+    string $ability,
+    ?string $minScope = null
+): string {
+    $role  = $account['role'];
+    $rank  = $role === 'employee' ? ($account['rank'] ?? 'employee') : null;
+    $need  = ['module' => $module, 'ability' => $ability];
+
+    $effective = Rbac::scope($pdo, $role, $module, $rank, $ability);
+
+    if ($effective === 'none') {
+        guard_forbidden($role, 'You do not have permission to do this.', $need);
+    }
+
+    if ($minScope !== null && !Rbac::scopeAtLeast($effective, $minScope)) {
+        guard_forbidden(
+            $role,
+            'Your access level does not cover this page.',
+            $need
+        );
+    }
+
+    return $effective;
+}
+
+/**
+ * Check one more permission inside a handler.
+ * Returns the effective scope; stops with 403 when it is not granted.
+ */
+function rbac_require(string $module, string $ability, ?string $minScope = null): string
+{
+    $account = $GLOBALS['__rbac_account'] ?? null;
+    if (!is_array($account)) {
+        $account = require_access();
+    }
+    return guard_check_permission(guard_pdo(), $account, $module, $ability, $minScope);
+}
+
+/** True when the signed-in account has this permission. For hiding buttons. */
+function rbac_can(string $module, string $ability = 'view', ?string $minScope = null): bool
+{
+    $account = $GLOBALS['__rbac_account'] ?? null;
+    if (!is_array($account)) {
+        return false;
+    }
+    $role  = $account['role'];
+    $rank  = $role === 'employee' ? ($account['rank'] ?? 'employee') : null;
+    $scope = Rbac::scope(guard_pdo(), $role, $module, $rank, $ability);
+
+    return $scope !== 'none'
+        && ($minScope === null || Rbac::scopeAtLeast($scope, $minScope));
+}
+
+/** Effective scope of the signed-in account ('none' when not granted). */
+function rbac_scope(string $module, string $ability = 'view'): string
+{
+    $account = $GLOBALS['__rbac_account'] ?? null;
+    if (!is_array($account)) {
+        return 'none';
+    }
+    $role = $account['role'];
+    $rank = $role === 'employee' ? ($account['rank'] ?? 'employee') : null;
+    return Rbac::scope(guard_pdo(), $role, $module, $rank, $ability);
+}
+
+/**
+ * Protect EVERY POST handler of a page with one line.
+ *
+ * Call it right after require_access(). On GET it does nothing. On POST it
+ * works out which ability the submitted action needs and checks it BEFORE any
+ * handler code runs.
+ *
+ *   // forms post  form=create_period | form=set_salary ...
+ *   rbac_gate_post('payroll', ['create_period' => 'create', 'set_salary' => 'edit'], 'form');
+ *
+ *   // forms identified by which field is present (isset style)
+ *   rbac_gate_post('promotion_management', ['submit_recommendation' => 'submit', 'manager_decision' => 'approve']);
+ *
+ * An action that is not in the map needs $default (edit), so a new handler is
+ * never accidentally left open.
+ *
+ * @param array<string,string> $map  action value (or field name) => ability
+ * @param string|null          $key  POST field whose value picks the action; null = isset style
+ */
+function rbac_gate_post(
+    string $module,
+    array $map = [],
+    ?string $key = null,
+    string $default = 'edit',
+    string $minScope = 'own'
+): void {
+    if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) !== 'POST') {
+        return;
+    }
+
+    $ability = $default;
+    if ($key !== null) {
+        $value = (string) ($_POST[$key] ?? '');
+        if ($value !== '' && isset($map[$value])) {
+            $ability = $map[$value];
         }
-
-        // Check data scope if the page requires a specific scope.
-        if ($scope !== null) {
-            $effectiveScope = Rbac::scope(
-                $pdo,
-                $role,
-                $module,
-                $rank,
-                $ability
-            );
-
-            if ($effectiveScope !== $scope) {
-                guard_forbidden(
-                    $role,
-                    'You do not have the required data access scope for this page.'
-                );
+    } else {
+        foreach ($map as $field => $mapped) {
+            if (isset($_POST[$field])) {
+                $ability = $mapped;
+                break;
             }
         }
     }
 
-    return $account;
+    rbac_require($module, $ability, $minScope);
 }
 
 /**
@@ -432,7 +564,7 @@ function require_rank(
 
     if (
         $actualRank !== Rbac::normalizeRank($rank) ||
-        !Rbac::rankCan($actualRank, $module, $ability)
+        !Rbac::can(guard_pdo(), 'employee', $module, $ability, $actualRank)
     ) {
         guard_forbidden(
             $account['role'],

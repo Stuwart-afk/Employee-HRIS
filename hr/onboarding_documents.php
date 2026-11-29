@@ -2,6 +2,8 @@
 // hr/onboarding_documents.php
 
 require_once __DIR__ . '/../authentication/guard.php';
+$account = require_access('employee_onboarding', 'view', 'all', ['admin', 'hr']);
+rbac_gate_post('employee_onboarding', [], 'action', 'edit', 'all');
 require_once __DIR__ . '/../config/database.php';
 
 $realtimeHelper = __DIR__ . '/../includes/realtime_push.php';

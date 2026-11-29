@@ -1,7 +1,7 @@
 <?php
 // manager/team.php: the manager's direct reports (read only).
 require_once __DIR__ . '/../authentication/guard.php';
-$account = require_access('employee_records', 'view', 'team', ['manager']);
+$account = require_access('employee_records', 'view', 'team', ['employee']);
 
 $pdo = guard_pdo();
 
@@ -10,9 +10,11 @@ require_once __DIR__ . '/../config/helpers.php'; // h()
 $q = trim((string)($_GET['q'] ?? ''));
 
 $members = [];
-if ($account['employee_id'] !== null) {
-    // Only rows where manager_id is THIS manager. The id comes from the
-    // verified account, never from the request.
+$visibleIds = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
+if ($visibleIds) {
+    // Only people this account's scope allows (team leader: direct reports,
+    // manager: department). The ids come from the verified account.
+    $inList = implode(',', array_fill(0, count($visibleIds), '?'));
     $st = $pdo->prepare("
         SELECT e.id, e.employee_id, e.first_name, e.middle_name, e.last_name, e.email, e.phone,
                e.employment_status, e.date_hired,
@@ -20,10 +22,10 @@ if ($account['employee_id'] !== null) {
         FROM employees e
         LEFT JOIN departments d ON d.id = e.department_id
         LEFT JOIN positions p ON p.id = e.position_id
-        WHERE e.manager_id = :m
+        WHERE e.id IN ({$inList})
         ORDER BY e.last_name, e.first_name
     ");
-    $st->execute(['m' => $account['employee_id']]);
+    $st->execute($visibleIds);
     $members = $st->fetchAll(PDO::FETCH_ASSOC);
 
     if ($q !== '') {

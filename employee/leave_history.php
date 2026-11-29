@@ -12,7 +12,8 @@ date_default_timezone_set('Asia/Manila');
 // 1. Check login session (same rules as file_leave.php)
 // Logged in, account still active, employee portal, allowed by the permission matrix
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('leave_requests', 'view', 'own', ['employee']);
+$account = require_access('leave_requests', 'view', 'own', ['employee']);
+rbac_gate_post('leave_requests', ['cancel_request' => 'submit'], 'action', 'submit', 'own');
 
 if (empty($_SESSION['employee_id'])) {
     header("Location: ../authentication/login.php");

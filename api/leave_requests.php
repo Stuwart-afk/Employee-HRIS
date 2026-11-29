@@ -21,8 +21,8 @@ try {
     $scope = api_require_permission($pdo, $account, 'leave_requests', 'view', ['all', 'team']);
     $model = new LeaveRequest($pdo);
 
-    if ($scope === 'team') {
-        $team = Rbac::teamEmployeeIds($pdo, $account['employee_id']);
+    if ($scope !== 'all') {
+        $team = Rbac::visibleEmployeeIds($pdo, $account, $scope) ?? [];
         // Asking for someone outside the team just returns nothing.
         $ids = $employeeId !== null ? array_values(array_intersect([$employeeId], $team)) : $team;
         $requests = $model->searchForEmployees($ids, $status);

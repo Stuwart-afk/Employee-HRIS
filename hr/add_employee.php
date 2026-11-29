@@ -1,7 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('employee_records', 'edit', 'all');
+require_access('employee_records', 'create', 'all', ['admin', 'hr']);
 
 require __DIR__ . '/../config/database.php';
 require __DIR__ . '/../classes/Employee.php';

@@ -17,7 +17,7 @@ try {
     // everyone's records to create.
     $scope = api_require_permission(
         $pdo, $account, 'employee_records',
-        $method === 'POST' ? 'edit' : 'view',
+        $method === 'POST' ? 'create' : 'view',
         $method === 'POST' ? ['all'] : ['all', 'team']
     );
     $model = new Employee($pdo);
@@ -51,8 +51,9 @@ try {
 
     $employees = $model->getAll();
 
-    if ($scope === 'team') {
-        $team = Rbac::teamEmployeeIds($pdo, $account['employee_id']);
+    if ($scope !== 'all') {
+        // department / team scope: only the people this account may see
+        $team = Rbac::visibleEmployeeIds($pdo, $account, $scope) ?? [];
         $employees = array_values(array_filter(
             $employees,
             static fn (array $e): bool => in_array((int)$e['id'], $team, true)

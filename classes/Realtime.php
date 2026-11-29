@@ -110,11 +110,13 @@ final class Realtime
     {
         $channels = [];
 
+        // Rank comes from Rbac::bindAccount() (set by api_require_account()).
         if (Rbac::can($pdo, $role, 'leave_requests', 'view')) {
             switch (Rbac::scope($pdo, $role, 'leave_requests')) {
                 case 'all':
                     $channels[] = 'hr';
                     break;
+                case 'department':
                 case 'team':
                     foreach (array_slice(Rbac::teamEmployeeIds($pdo, $employeeId), 0, self::MAX_TEAM_CHANNELS) as $id) {
                         $channels[] = 'employee:' . $id;

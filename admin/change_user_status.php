@@ -6,7 +6,8 @@ require_once __DIR__ . '/../authentication/guard.php';
 $account = require_access(
     'user_management',
     'edit',
-    'all'
+    'all',
+    ['admin']
 );
 
 require_once __DIR__ . '/../classes/AuditLogger.php';

@@ -3,11 +3,13 @@
 require_once __DIR__ . '/../authentication/guard.php';
 
 $account = require_access(
-    'employee_records',
+    'promotion_management',
     'view',
     'all',
     ['hr', 'admin']
 );
+// every POST here is an HR approve / reject decision
+rbac_gate_post('promotion_management', [], null, 'approve', 'all');
 
 require_once __DIR__ . '/../config/helpers.php';
 

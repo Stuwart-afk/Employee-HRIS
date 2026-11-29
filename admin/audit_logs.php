@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../authentication/guard.php';
-require_access('audit_logs', 'view', 'all');
+require_access('audit_logs', 'view', 'all', ['admin']);
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/../config/helpers.php';
 
