@@ -2,21 +2,11 @@
 
 require_once __DIR__ . '/../authentication/guard.php';
 
-$account = require_access(
-    null,
-    'view',
-    null,
-    ['employee']
-);
+$account = require_access('leave_requests', 'view', 'team', ['employee']);
+// approve and reject are both the "approve" permission
+rbac_gate_post('leave_requests', ['approve' => 'approve', 'reject' => 'approve'], 'decision', 'approve', 'team');
 
 $rank = account_rank($account);
-
-if (!in_array($rank, ['team_leader', 'manager'], true)) {
-    guard_forbidden(
-        $account['role'],
-        'Only Team Leaders and Managers can access team leave.'
-    );
-}
 
 require_once __DIR__ . '/../config/helpers.php';
 require_once __DIR__ . '/../classes/LeaveRequest.php';
@@ -24,10 +14,7 @@ require_once __DIR__ . '/../classes/LeaveBalance.php'; // approve() deducts from
 
 $pdo = guard_pdo();
 
-$teamEmployeeIds = Rbac::teamEmployeeIds(
-    $pdo,
-    $account['employee_id']
-);
+$teamEmployeeIds = Rbac::visibleEmployeeIds($pdo, $account, $account['scope']) ?? [];
 
 $leaveModel = new LeaveRequest($pdo);
 
