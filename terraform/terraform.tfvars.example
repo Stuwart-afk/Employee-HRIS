@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (which is git-ignored) and fill in.
+
+# REQUIRED - change this! The old value "admin123" is guessable.
+grafana_admin_password = "change-me-to-something-long"
+
+# ---- OPTIONAL: email alerts (reuse the Gmail App Password from monitoring/.env)
+# alert_email_to = "you@gmail.com"
+# smtp_username  = "you@gmail.com"
+# smtp_password  = "your-16-char-google-app-password"
+# smtp_host      = "smtp.gmail.com"
+# smtp_port      = 587
+
+# ---- OPTIONAL: Discord alerts (Channel settings > Integrations > Webhooks)
+# discord_webhook_url = "https://discord.com/api/webhooks/..."
