@@ -265,7 +265,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <!-- USERNAME OR EMAIL -->
                             <div class="field-email">
                                 <label for="identifier" class="email-address">
-                                    Username or Employee Email
+                                    Username
                                 </label>
 
                                 <div class="input-email-box">
