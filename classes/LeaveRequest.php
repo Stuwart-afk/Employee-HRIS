@@ -174,8 +174,9 @@ class LeaveRequest
     /**
      * @param array $actor Reviewer account for the audit trail:
      *                     ['id' => ?int, 'name' => ?string, 'email' => ?string, 'role' => ?string]
+     * @param string|null $remarks Optional note, kept in the leave history (the employee can read it)
      */
-    public function approve(int $requestId, ?int $hrUserId = null, array $actor = []): bool
+    public function approve(int $requestId, ?int $hrUserId = null, array $actor = [], ?string $remarks = null): bool
     {
         try {
             $this->pdo->beginTransaction();
@@ -235,7 +236,8 @@ class LeaveRequest
                 LeaveAuditLog::ACTION_APPROVED,
                 'Pending',
                 'Approved',
-                $actor + ['id' => $hrUserId, 'role' => 'hr']
+                $actor + ['id' => $hrUserId, 'role' => 'hr'],
+                $remarks
             );
             return true;
         } catch (Throwable $e) {
@@ -244,7 +246,10 @@ class LeaveRequest
         }
     }
 
-    public function reject(int $requestId, ?int $hrUserId = null, array $actor = []): bool
+    /**
+     * @param string|null $remarks Optional reason, kept in the leave history (the employee can read it)
+     */
+    public function reject(int $requestId, ?int $hrUserId = null, array $actor = [], ?string $remarks = null): bool
     {
         $sql = "UPDATE leave_requests
                 SET status='Rejected', approved_by=:by, approved_at=NOW()
@@ -267,7 +272,8 @@ class LeaveRequest
             LeaveAuditLog::ACTION_REJECTED,
             'Pending',
             'Rejected',
-            $actor + ['id' => $hrUserId, 'role' => 'hr']
+            $actor + ['id' => $hrUserId, 'role' => 'hr'],
+            $remarks
         );
 
         AuditLogger::log('leave.reject', 'leave_request', $requestId, [
@@ -322,6 +328,186 @@ class LeaveRequest
             // Audit table may not exist yet on a fresh install; treat as none.
             return 0;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // HR "Leave Requests" tab: filtered, paginated reads. Additive: the
+    // older getForHR() / search() above are unchanged.
+    // ------------------------------------------------------------------
+
+    private const HR_LIST_SELECT = "
+        SELECT lr.id, lr.employee_id, e.employee_id AS employee_no,
+               e.first_name, e.middle_name, e.last_name,
+               d.name AS department_name,
+               lr.leave_type_id, lt.leave_name, lt.default_days AS type_default_days,
+               lr.start_date, lr.end_date, lr.number_of_days, lr.reason, lr.status,
+               lr.approved_by, lr.approved_at, lr.created_at,
+               DATEDIFF(NOW(), lr.created_at) AS waiting_days
+        FROM leave_requests lr
+        JOIN employees e ON e.id = lr.employee_id
+        JOIN leave_types lt ON lt.id = lr.leave_type_id
+        LEFT JOIN departments d ON d.id = e.department_id
+    ";
+
+    /**
+     * Requests for the HR list, one page at a time.
+     *
+     * Filters (all optional): status ('All' or empty = any), q (employee no
+     * or name), type (leave_types.id), from / to (Y-m-d; a request matches
+     * when its dates overlap the range).
+     *
+     * Pending requests come oldest first (the order HR should handle them),
+     * every other view newest first.
+     */
+    public function searchForHR(array $filters = [], int $limit = 10, int $offset = 0): array
+    {
+        $params = [];
+        $where = $this->hrFilterSql($filters, $params, true);
+        $oldestFirst = ($filters['status'] ?? '') === 'Pending';
+        $sql = self::HR_LIST_SELECT . $where
+            . ($oldestFirst
+                ? ' ORDER BY lr.created_at ASC, lr.id ASC'
+                : ' ORDER BY lr.created_at DESC, lr.id DESC')
+            . ' LIMIT ' . max(1, $limit) . ' OFFSET ' . max(0, $offset);
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return $st->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    public function countForHR(array $filters = []): int
+    {
+        $params = [];
+        $sql = "SELECT COUNT(*)
+                FROM leave_requests lr
+                JOIN employees e ON e.id = lr.employee_id
+                JOIN leave_types lt ON lt.id = lr.leave_type_id"
+            . $this->hrFilterSql($filters, $params, true);
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+        return (int)$st->fetchColumn();
+    }
+
+    /**
+     * Requests per status under the same search / type / date filters
+     * (the status filter itself is ignored): the numbers on the status tabs.
+     * Returns ['Pending' => n, 'Approved' => n, 'Rejected' => n, 'Cancelled' => n, 'All' => n].
+     */
+    public function statusCounts(array $filters = []): array
+    {
+        $params = [];
+        $sql = "SELECT lr.status, COUNT(*) AS c
+                FROM leave_requests lr
+                JOIN employees e ON e.id = lr.employee_id
+                JOIN leave_types lt ON lt.id = lr.leave_type_id"
+            . $this->hrFilterSql($filters, $params, false)
+            . " GROUP BY lr.status";
+        $st = $this->pdo->prepare($sql);
+        $st->execute($params);
+
+        $counts = array_fill_keys(self::STATUSES, 0);
+        $counts['All'] = 0;
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $status = (string)$row['status'];
+            if (array_key_exists($status, $counts)) {
+                $counts[$status] = (int)$row['c'];
+            }
+            $counts['All'] += (int)$row['c'];
+        }
+        return $counts;
+    }
+
+    /** The oldest Pending requests, front of the approval queue first. */
+    public function getPendingQueue(int $limit = 5): array
+    {
+        $st = $this->pdo->query(
+            self::HR_LIST_SELECT
+            . " WHERE lr.status = 'Pending'"
+            . " ORDER BY lr.created_at ASC, lr.id ASC"
+            . " LIMIT " . max(1, $limit)
+        );
+        return $st->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Status history rows for the given requests, oldest first. Empty when
+     * the audit table does not exist yet (fresh installs).
+     *
+     * @param int[] $requestIds
+     */
+    public function getHistoryForRequests(array $requestIds): array
+    {
+        $ids = [];
+        foreach ($requestIds as $value) {
+            $id = (int)$value;
+            if ($id > 0) {
+                $ids[$id] = $id;
+            }
+        }
+        if (!$ids) {
+            return [];
+        }
+        try {
+            $st = $this->pdo->query(
+                "SELECT leave_request_id, action, old_status, new_status,
+                        performed_by_name, performed_by_role, remarks, created_at
+                 FROM leave_request_logs
+                 WHERE leave_request_id IN (" . implode(',', $ids) . ")
+                 ORDER BY leave_request_id ASC, created_at ASC, id ASC"
+            );
+            return $st->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $e) {
+            error_log('LeaveRequest::getHistoryForRequests failed: ' . $e->getMessage());
+            return [];
+        }
+    }
+
+    /**
+     * WHERE clause (with a leading space, or '') for the HR filters. Needs
+     * the aliases lr, e and lt. Placeholders are unique, so this works with
+     * native and emulated prepared statements alike.
+     */
+    private function hrFilterSql(array $filters, array &$params, bool $withStatus): string
+    {
+        $where = [];
+
+        $status = (string)($filters['status'] ?? '');
+        if ($withStatus && $status !== '' && $status !== 'All') {
+            $where[] = 'lr.status = :f_status';
+            $params['f_status'] = $status;
+        }
+
+        $q = trim((string)($filters['q'] ?? ''));
+        if ($q !== '') {
+            $like = '%' . addcslashes($q, '\\%_') . '%';
+            $where[] = "(e.employee_id LIKE :f_q1
+                      OR e.first_name LIKE :f_q2
+                      OR e.last_name LIKE :f_q3
+                      OR CONCAT(e.first_name, ' ', e.last_name) LIKE :f_q4
+                      OR CONCAT(e.last_name, ', ', e.first_name) LIKE :f_q5)";
+            foreach (['f_q1', 'f_q2', 'f_q3', 'f_q4', 'f_q5'] as $key) {
+                $params[$key] = $like;
+            }
+        }
+
+        $type = (int)($filters['type'] ?? 0);
+        if ($type > 0) {
+            $where[] = 'lr.leave_type_id = :f_type';
+            $params['f_type'] = $type;
+        }
+
+        $from = (string)($filters['from'] ?? '');
+        if ($from !== '') {
+            $where[] = 'lr.end_date >= :f_from';
+            $params['f_from'] = $from;
+        }
+
+        $to = (string)($filters['to'] ?? '');
+        if ($to !== '') {
+            $where[] = 'lr.start_date <= :f_to';
+            $params['f_to'] = $to;
+        }
+
+        return $where ? ' WHERE ' . implode(' AND ', $where) : '';
     }
 
     private function audit(): LeaveAuditLog
