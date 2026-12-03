@@ -3,6 +3,7 @@
 !.env.example
 
 config/supabase.php
+config/realtime.json
 /vendor/
 monitoring/.env
 terraform.tfvars
