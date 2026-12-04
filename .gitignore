@@ -1,21 +1,30 @@
+# Environment variables
 .env
 .env.*
 !.env.example
+!**/.env.example
 
-config/supabase.php
-config/realtime.json
+# Configuration files containing secrets
+/config/realtime.json
+/config/supabase.php
+
+# Dependencies
 /vendor/
-monitoring/.env
-terraform.tfvars
-node_modules/
-*.tfstate
-*.tfstate.*
-.terraform/
+/node_modules/
+**/node_modules/
 
-# Terraform state
+# Terraform variables and state
+*.tfvars
+*.tfvars.json
 *.tfstate
 *.tfstate.*
-.terraform/
 
 # Terraform generated files
+.terraform/
+**/.terraform/
 terraform/.generated/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/

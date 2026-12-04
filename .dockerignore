@@ -1,0 +1,40 @@
+
+# Git files
+.git
+.github
+
+# Environment variables and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+! .env.example
+!**/.env.example
+
+# PHP dependencies (installed during Docker build)
+vendor/
+
+# Node.js dependencies
+node_modules/
+**/node_modules/
+
+# Terraform files
+terraform/
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+
+# Development and testing files
+tests/
+loadtest/
+selenium/
+.phpunit.result.cache
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Sensitive application configuration
+/config/realtime.json
+/config/supabase.php
